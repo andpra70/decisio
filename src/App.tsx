@@ -1,0 +1,902 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  BarChart3,
+  FileStack,
+  FileUp,
+  LayoutDashboard,
+  Menu,
+  Moon,
+  SlidersHorizontal,
+  Sun,
+  X,
+} from 'lucide-react';
+import {
+  ChartViewMode,
+  CustomModelMeta,
+  DEFAULT_PREFERENCES,
+  DistributionChartType,
+  InferenceResult,
+  LiveMetricPoint,
+  NavSection,
+  ParsedDocument,
+  QaMessage,
+  UserPreferences,
+} from './types';
+import {
+  clearCustomRuntime,
+  downloadOnnxModelBytes,
+  getCustomRuntime,
+  LoadedOnnxRuntime,
+  loadCustomOnnxSession,
+  loadPresetSession,
+  runOnnxInference,
+} from './lib/onnxEngine';
+import { aggregateFeatureVectors } from './lib/featureExtractor';
+import { isOnnxFile, parseUploadedFile } from './lib/fileParsers';
+import { answerQuestionLocally, pickPrimaryForecast } from './lib/localQaEngine';
+import { createSampleDocuments } from './lib/sampleData';
+import { ChartsPanel } from './components/ChartsPanel';
+import { DropZone } from './components/DropZone';
+import { QaPanel } from './components/QaPanel';
+import { DocumentsTable } from './components/DocumentsTable';
+import { DocumentDrawer } from './components/DocumentDrawer';
+import { PreferencesPanel } from './components/PreferencesPanel';
+
+const PREFS_KEY = 'decisio_preferences_v1';
+const HISTORY_KEY = 'decisio_qa_history_v1';
+
+function loadSavedPreferences(): UserPreferences {
+  try {
+    const raw = localStorage.getItem(PREFS_KEY);
+    if (!raw) return DEFAULT_PREFERENCES;
+    return { ...DEFAULT_PREFERENCES, ...JSON.parse(raw) };
+  } catch {
+    return DEFAULT_PREFERENCES;
+  }
+}
+
+function loadSavedHistory(): QaMessage[] {
+  try {
+    const raw = localStorage.getItem(HISTORY_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.slice(-30) : [];
+  } catch {
+    return [];
+  }
+}
+
+function timeTickLabel(ts = Date.now()): string {
+  return new Date(ts).toLocaleTimeString('it-IT', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
+export default function App() {
+  const [preferences, setPreferences] = useState<UserPreferences>(loadSavedPreferences);
+  const [activeNav, setActiveNav] = useState<NavSection>('overview');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  const [documents, setDocuments] = useState<ParsedDocument[]>(() => createSampleDocuments());
+  const [inspectedDocId, setInspectedDocId] = useState<string | null>(null);
+  const [isProcessingFiles, setIsProcessingFiles] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+
+  const [runtime, setRuntime] = useState<LoadedOnnxRuntime | null>(null);
+  const [customModelMeta, setCustomModelMeta] = useState<CustomModelMeta | null>(null);
+  const [modelError, setModelError] = useState<string | null>(null);
+  const [latestInference, setLatestInference] = useState<InferenceResult | null>(null);
+  const [liveHistory, setLiveHistory] = useState<LiveMetricPoint[]>([]);
+  const [isLiveRunning, setIsLiveRunning] = useState<boolean>(preferences.liveMonitorEnabled);
+
+  const [chartMode, setChartMode] = useState<ChartViewMode>(preferences.defaultChartView);
+  const [distributionType, setDistributionType] = useState<DistributionChartType>(
+    preferences.distributionChartType,
+  );
+
+  const [messages, setMessages] = useState<QaMessage[]>(() =>
+    loadSavedPreferences().persistHistory ? loadSavedHistory() : [],
+  );
+  const [isAnswering, setIsAnswering] = useState(false);
+
+  const headerFileInputRef = useRef<HTMLInputElement | null>(null);
+  const docsRef = useRef(documents);
+  docsRef.current = documents;
+  const runtimeRef = useRef(runtime);
+  runtimeRef.current = runtime;
+  const prefsRef = useRef(preferences);
+  prefsRef.current = preferences;
+
+  // Apply theme & accent on documentElement
+  useEffect(() => {
+    const root = document.documentElement;
+    if (preferences.theme === 'dark') {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+    root.setAttribute('data-accent', preferences.accent);
+  }, [preferences.theme, preferences.accent]);
+
+  // Persist preferences locally
+  useEffect(() => {
+    try {
+      localStorage.setItem(PREFS_KEY, JSON.stringify(preferences));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [preferences]);
+
+  // Persist Q&A history if enabled
+  useEffect(() => {
+    try {
+      if (preferences.persistHistory) {
+        localStorage.setItem(HISTORY_KEY, JSON.stringify(messages.slice(-30)));
+      } else {
+        localStorage.removeItem(HISTORY_KEY);
+      }
+    } catch {
+      // ignore
+    }
+  }, [messages, preferences.persistHistory]);
+
+  // Keep live toggle synced with preference
+  useEffect(() => {
+    setIsLiveRunning(preferences.liveMonitorEnabled);
+  }, [preferences.liveMonitorEnabled]);
+
+  const appendLiveMetric = useCallback(
+    (inf: InferenceResult, source: LiveMetricPoint['source'], labelOverride?: string) => {
+      const entropy = inf.probabilities.reduce(
+        (sum, p) => sum - (p > 1e-6 ? p * Math.log(p) : 0),
+        0,
+      );
+      const maxEntropy = Math.log(Math.max(2, inf.probabilities.length));
+      const coherence = Math.max(0, Math.min(100, (1 - entropy / maxEntropy) * 100));
+
+      const point: LiveMetricPoint = {
+        id: `pt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        timestamp: inf.timestamp,
+        label: labelOverride ?? timeTickLabel(inf.timestamp),
+        confidence: inf.confidence * 100,
+        riskScore: inf.riskScore * 100,
+        latencyMs: inf.latencyMs,
+        coherence,
+        source,
+      };
+
+      setLiveHistory((prev) => [...prev.slice(-19), point]);
+    },
+    [],
+  );
+
+  // Re-evaluate all docs and aggregate vector using a given runtime
+  const evaluateAllWithRuntime = useCallback(
+    async (
+      activeRt: LoadedOnnxRuntime,
+      targetDocs: ParsedDocument[],
+      prefs: UserPreferences,
+      source: LiveMetricPoint['source'] = 'inference',
+    ) => {
+      const updatedDocs: ParsedDocument[] = [];
+      for (const doc of targetDocs) {
+        const inf = await runOnnxInference(activeRt, doc.featureVector, prefs, doc.name);
+        updatedDocs.push({ ...doc, lastInference: inf });
+      }
+      setDocuments(updatedDocs);
+
+      const agg = aggregateFeatureVectors(updatedDocs);
+      const aggInf = await runOnnxInference(activeRt, agg, prefs, 'Dataset aggregato');
+      setLatestInference(aggInf);
+      appendLiveMetric(aggInf, source);
+    },
+    [appendLiveMetric],
+  );
+
+  // Load/switch active local ONNX model
+  useEffect(() => {
+    let cancelled = false;
+
+    async function initModel() {
+      setModelError(null);
+      try {
+        let rt: LoadedOnnxRuntime;
+        if (preferences.activeModelId === 'custom') {
+          const existing = getCustomRuntime();
+          if (!existing) {
+            rt = await loadPresetSession('risk-compliance', preferences.executionBackend);
+          } else {
+            rt = existing;
+          }
+        } else {
+          rt = await loadPresetSession(preferences.activeModelId, preferences.executionBackend);
+        }
+
+        if (cancelled) return;
+        setRuntime(rt);
+        await evaluateAllWithRuntime(rt, docsRef.current, prefsRef.current, 'inference');
+      } catch (err) {
+        if (!cancelled) {
+          setModelError(
+            err instanceof Error
+              ? `Errore inizializzazione ONNX locale: ${err.message}`
+              : 'Impossibile avviare il motore ONNX locale.',
+          );
+        }
+      }
+    }
+
+    initModel();
+    return () => {
+      cancelled = true;
+    };
+  }, [preferences.activeModelId, preferences.executionBackend, evaluateAllWithRuntime]);
+
+  // Re-score swiftly when calibration sliders change
+  useEffect(() => {
+    const rt = runtimeRef.current;
+    if (!rt) return;
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      if (cancelled) return;
+      await evaluateAllWithRuntime(rt, docsRef.current, preferences, 'inference');
+    }, 120);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    preferences.confidenceThreshold,
+    preferences.softmaxTemperature,
+    preferences.weightText,
+    preferences.weightNumeric,
+    preferences.weightVisual,
+    evaluateAllWithRuntime,
+  ]);
+
+  // Real-time monitoring loop running actual local ONNX inferences on slight sampling jitter
+  const triggerLiveInference = useCallback(async () => {
+    const rt = runtimeRef.current;
+    if (!rt) return;
+    const currentDocs = docsRef.current;
+    const baseVec = aggregateFeatureVectors(currentDocs);
+    // Subtle real-time perturbation representing live streaming window evaluation
+    const jittered = baseVec.map((v, i) => {
+      if (i >= 12 && i <= 14) return v;
+      const delta = (Math.random() - 0.5) * 0.04;
+      return Math.max(0, Math.min(1, v + delta));
+    });
+    const inf = await runOnnxInference(rt, jittered, prefsRef.current, 'Monitoraggio live');
+    setLatestInference(inf);
+    appendLiveMetric(inf, 'monitor');
+  }, [appendLiveMetric]);
+
+  useEffect(() => {
+    if (!isLiveRunning || !runtime || preferences.liveIntervalMs <= 0) return;
+    const id = window.setInterval(() => {
+      void triggerLiveInference();
+    }, preferences.liveIntervalMs);
+    return () => window.clearInterval(id);
+  }, [isLiveRunning, runtime, preferences.liveIntervalMs, triggerLiveInference]);
+
+  const updatePreference = useCallback(
+    <K extends keyof UserPreferences>(key: K, value: UserPreferences[K]) => {
+      setPreferences((prev) => ({ ...prev, [key]: value }));
+      if (key === 'defaultChartView') setChartMode(value as ChartViewMode);
+      if (key === 'distributionChartType') setDistributionType(value as DistributionChartType);
+    },
+    [],
+  );
+
+  const handleUploadCustomOnnx = useCallback(
+    async (file: File) => {
+      setUploadError(null);
+      setModelError(null);
+      try {
+        const buffer = await file.arrayBuffer();
+        const bytes = new Uint8Array(buffer);
+        const rt = await loadCustomOnnxSession(file.name, bytes);
+        setCustomModelMeta(rt.customMeta);
+        setRuntime(rt);
+        setPreferences((prev) => ({ ...prev, activeModelId: 'custom' }));
+        await evaluateAllWithRuntime(rt, docsRef.current, prefsRef.current, 'upload');
+      } catch (err) {
+        setModelError(
+          err instanceof Error
+            ? `Modello ONNX non valido (${file.name}): ${err.message}`
+            : `Impossibile caricare il modello ${file.name}.`,
+        );
+      }
+    },
+    [evaluateAllWithRuntime],
+  );
+
+  const handleFilesSelected = useCallback(
+    async (fileList: FileList | File[]) => {
+      const files = Array.from(fileList);
+      if (files.length === 0) return;
+
+      setIsProcessingFiles(true);
+      setUploadError(null);
+      const errors: string[] = [];
+      const addedDocs: ParsedDocument[] = [];
+
+      for (const file of files) {
+        if (isOnnxFile(file)) {
+          await handleUploadCustomOnnx(file);
+          continue;
+        }
+        try {
+          const parsed = await parseUploadedFile(file);
+          if (runtimeRef.current && prefsRef.current.autoAnalyzeOnUpload) {
+            const inf = await runOnnxInference(
+              runtimeRef.current,
+              parsed.featureVector,
+              prefsRef.current,
+              parsed.name,
+            );
+            parsed.lastInference = inf;
+          }
+          addedDocs.push(parsed);
+        } catch (err) {
+          errors.push(
+            err instanceof Error ? err.message : `Errore durante la lettura di ${file.name}.`,
+          );
+        }
+      }
+
+      if (addedDocs.length > 0) {
+        const nextDocs = [...addedDocs, ...docsRef.current];
+        setDocuments(nextDocs);
+        if (runtimeRef.current && prefsRef.current.autoAnalyzeOnUpload) {
+          const agg = aggregateFeatureVectors(nextDocs);
+          const aggInf = await runOnnxInference(
+            runtimeRef.current,
+            agg,
+            prefsRef.current,
+            `Caricamento (${addedDocs.length} file)`,
+          );
+          setLatestInference(aggInf);
+          appendLiveMetric(aggInf, 'upload');
+        }
+      }
+
+      if (errors.length > 0) {
+        setUploadError(errors.join(' '));
+      }
+      setIsProcessingFiles(false);
+    },
+    [appendLiveMetric, handleUploadCustomOnnx],
+  );
+
+  const handleRemoveDocument = useCallback(
+    async (id: string) => {
+      const next = docsRef.current.filter((d) => d.id !== id);
+      setDocuments(next);
+      if (inspectedDocId === id) setInspectedDocId(null);
+      if (runtimeRef.current && next.length > 0) {
+        const agg = aggregateFeatureVectors(next);
+        const aggInf = await runOnnxInference(runtimeRef.current, agg, prefsRef.current, 'Dataset aggiornato');
+        setLatestInference(aggInf);
+        appendLiveMetric(aggInf, 'inference');
+      } else if (next.length === 0) {
+        setLatestInference(null);
+      }
+    },
+    [appendLiveMetric, inspectedDocId],
+  );
+
+  const handleClearAllDocuments = useCallback(() => {
+    setDocuments([]);
+    setInspectedDocId(null);
+    setLatestInference(null);
+  }, []);
+
+  const handleLoadSamples = useCallback(async () => {
+    const samples = createSampleDocuments();
+    if (runtimeRef.current) {
+      await evaluateAllWithRuntime(runtimeRef.current, samples, prefsRef.current, 'upload');
+    } else {
+      setDocuments(samples);
+    }
+  }, [evaluateAllWithRuntime]);
+
+  const handleAsk = useCallback(
+    async (question: string) => {
+      const rt = runtimeRef.current;
+      if (!rt) return;
+
+      const userMsg: QaMessage = {
+        id: `u_${Date.now()}`,
+        role: 'user',
+        text: question,
+        timestamp: Date.now(),
+      };
+      setMessages((prev) => [...prev, userMsg]);
+      setIsAnswering(true);
+
+      try {
+        const answer = await answerQuestionLocally(question, docsRef.current, rt, prefsRef.current);
+        setLatestInference(answer.inference);
+        appendLiveMetric(answer.inference, 'query', 'Query');
+
+        const botMsg: QaMessage = {
+          id: `a_${Date.now()}`,
+          role: 'assistant',
+          text: answer.text,
+          timestamp: Date.now(),
+          inference: answer.inference,
+          citations: answer.citations,
+          forecast: answer.forecast,
+          highlights: answer.highlights,
+        };
+        setMessages((prev) => [...prev, botMsg]);
+      } finally {
+        setIsAnswering(false);
+      }
+    },
+    [appendLiveMetric],
+  );
+
+  const handleExportJson = useCallback(() => {
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      model: runtime?.preset?.name ?? customModelMeta?.fileName ?? 'Locale',
+      preferences,
+      latestInference,
+      documents: documents.map((d) => ({
+        name: d.name,
+        kind: d.kind,
+        sizeBytes: d.sizeBytes,
+        wordCount: d.wordCount,
+        keywords: d.keywords,
+        lastInference: d.lastInference,
+      })),
+      liveHistory,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `decisio-report-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }, [runtime, customModelMeta, preferences, latestInference, documents, liveHistory]);
+
+  const handleExportCsv = useCallback(() => {
+    const header = 'Ora,Origine,Confidenza_%,Rischio_%,Coerenza_%,Latenza_ms\n';
+    const rows = liveHistory
+      .map(
+        (p) =>
+          `${p.label},${p.source},${p.confidence.toFixed(2)},${p.riskScore.toFixed(2)},${p.coherence.toFixed(2)},${p.latencyMs.toFixed(3)}`,
+      )
+      .join('\n');
+    const blob = new Blob([header + rows], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `decisio-metriche-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }, [liveHistory]);
+
+  const handleDownloadActiveOnnx = useCallback(() => {
+    if (!runtime) return;
+    const baseName = runtime.preset ? `decisio-${runtime.preset.id}.onnx` : customModelMeta?.fileName ?? 'decisio-model.onnx';
+    downloadOnnxModelBytes(runtime.modelBytes, baseName);
+  }, [runtime, customModelMeta]);
+
+  const handleClearCustomModel = useCallback(() => {
+    clearCustomRuntime();
+    setCustomModelMeta(null);
+    setPreferences((prev) => ({ ...prev, activeModelId: 'risk-compliance' }));
+  }, []);
+
+  const handleResetPreferences = useCallback(() => {
+    setPreferences(DEFAULT_PREFERENCES);
+    setChartMode(DEFAULT_PREFERENCES.defaultChartView);
+    setDistributionType(DEFAULT_PREFERENCES.distributionChartType);
+  }, []);
+
+  const { forecast, docName: forecastDocName } = useMemo(() => pickPrimaryForecast(documents), [documents]);
+
+  const inspectedDoc = useMemo(
+    () => documents.find((d) => d.id === inspectedDocId) ?? null,
+    [documents, inspectedDocId],
+  );
+
+  const averageConfidence = useMemo(() => {
+    const scored = documents.filter((d) => d.lastInference);
+    if (scored.length === 0) return latestInference ? latestInference.confidence * 100 : null;
+    const sum = scored.reduce((acc, d) => acc + (d.lastInference?.confidence ?? 0) * 100, 0);
+    return sum / scored.length;
+  }, [documents, latestInference]);
+
+  const activeModelLabel =
+    runtime?.preset?.name ?? customModelMeta?.fileName ?? 'Modello ONNX locale';
+
+  const densityPad =
+    preferences.density === 'compact'
+      ? 'p-4 lg:p-5 gap-4'
+      : preferences.density === 'comfortable'
+        ? 'p-6 lg:p-8 gap-7'
+        : 'p-5 lg:p-6 gap-5';
+
+  const navItems: Array<{ id: NavSection; label: string; icon: typeof LayoutDashboard }> = [
+    { id: 'overview', label: 'Analisi', icon: LayoutDashboard },
+    { id: 'documents', label: 'Documenti', icon: FileStack },
+    { id: 'charts', label: 'Grafici', icon: BarChart3 },
+    { id: 'preferences', label: 'Preferenze', icon: SlidersHorizontal },
+  ];
+
+  const sectionTitles: Record<NavSection, string> = {
+    overview: 'Analisi',
+    documents: 'Documenti',
+    charts: 'Grafici',
+    preferences: 'Preferenze',
+  };
+
+  return (
+    <div className="flex min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+      {/* Desktop Sidebar */}
+      <aside className="hidden w-60 shrink-0 flex-col border-r border-slate-200 bg-white lg:flex dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex h-15 items-center border-b border-slate-200 px-5 dark:border-slate-800">
+          <button
+            type="button"
+            onClick={() => setActiveNav('overview')}
+            className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap dark:text-slate-100"
+          >
+            Decisio
+          </button>
+        </div>
+
+        <nav className="flex-1 space-y-1 p-3" aria-label="Navigazione principale">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = activeNav === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveNav(item.id)}
+                className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium whitespace-nowrap transition-colors ${
+                  active
+                    ? 'bg-accent-soft text-accent'
+                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100'
+                }`}
+              >
+                <Icon className="h-4 w-4 shrink-0" />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="border-t border-slate-200 p-4 dark:border-slate-800">
+          <p className="text-xs font-medium text-slate-800 dark:text-slate-200 truncate">
+            {activeModelLabel}
+          </p>
+          <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+            Esecuzione 100% locale · Nessun servizio esterno
+          </p>
+          <button
+            type="button"
+            onClick={() => updatePreference('theme', preferences.theme === 'light' ? 'dark' : 'light')}
+            className="mt-3 flex w-full items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+          >
+            <span>{preferences.theme === 'light' ? 'Tema chiaro' : 'Tema scuro'}</span>
+            {preferences.theme === 'light' ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+          </button>
+        </div>
+      </aside>
+
+      {/* Mobile Navigation Drawer */}
+      {mobileMenuOpen && (
+        <div
+          className="fixed inset-0 z-50 flex bg-slate-950/40 lg:hidden"
+          onClick={() => setMobileMenuOpen(false)}
+        >
+          <aside
+            className="flex h-full w-64 flex-col bg-white p-4 dark:bg-slate-900"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-4 flex items-center justify-between border-b border-slate-200 pb-3 dark:border-slate-800">
+              <span className="text-lg font-bold tracking-tight">Decisio</span>
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(false)}
+                aria-label="Chiudi menu"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <nav className="space-y-1">
+              {navItems.map((item) => {
+                const Icon = item.icon;
+                const active = activeNav === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveNav(item.id);
+                      setMobileMenuOpen(false);
+                    }}
+                    className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2.5 text-sm font-medium ${
+                      active
+                        ? 'bg-accent-soft text-accent'
+                        : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <Icon className="h-4 w-4" />
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+            </nav>
+          </aside>
+        </div>
+      )}
+
+      {/* Main Content Area */}
+      <div className="flex min-w-0 flex-1 flex-col">
+        <header className="sticky top-0 z-20 flex h-15 items-center justify-between gap-8 border-b border-slate-200 bg-white/95 px-5 backdrop-blur-xs lg:px-6 dark:border-slate-800 dark:bg-slate-900/95">
+          <div className="flex min-w-0 items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              aria-label="Apri menu"
+              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-200 text-slate-600 lg:hidden dark:border-slate-700 dark:text-slate-300"
+            >
+              <Menu className="h-4 w-4" />
+            </button>
+            <div className="flex items-center gap-2 text-sm whitespace-nowrap truncate">
+              <span className="text-slate-500 dark:text-slate-400">Decisio</span>
+              <span className="text-slate-300 dark:text-slate-700">/</span>
+              <span className="font-semibold text-slate-900 dark:text-slate-100">
+                {sectionTitles[activeNav]}
+              </span>
+            </div>
+          </div>
+
+          <div className="hidden items-center gap-2 text-xs text-slate-500 md:flex whitespace-nowrap shrink-0 dark:text-slate-400">
+            <span>{activeModelLabel}</span>
+            <span aria-hidden="true">·</span>
+            <span className="tabular-nums">{documents.length} file</span>
+            <span aria-hidden="true">·</span>
+            <span>Solo locale</span>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <input
+              ref={headerFileInputRef}
+              type="file"
+              multiple
+              accept=".pdf,.txt,.csv,.json,.md,.log,.tsv,.png,.jpg,.jpeg,.webp,.gif,.bmp,.svg,.onnx"
+              className="sr-only"
+              onChange={(e) => {
+                if (e.target.files) void handleFilesSelected(e.target.files);
+                e.target.value = '';
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => headerFileInputRef.current?.click()}
+              className="btn-accent inline-flex h-9 items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg px-3.5 text-xs font-medium transition-colors"
+            >
+              <FileUp className="h-3.5 w-3.5" />
+              <span>Carica file</span>
+            </button>
+          </div>
+        </header>
+
+        <main className={`mx-auto flex w-full max-w-[1440px] flex-1 flex-col ${densityPad}`}>
+          {modelError && (
+            <div
+              role="alert"
+              className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs font-medium text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300"
+            >
+              {modelError}
+            </div>
+          )}
+
+          {activeNav === 'overview' && (
+            <>
+              {/* Compact 4-metric KPI strip */}
+              <section
+                aria-label="Metriche principali"
+                className="grid grid-cols-2 divide-y divide-slate-200 rounded-xl border border-slate-200 bg-white sm:grid-cols-4 sm:divide-x sm:divide-y-0 dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900"
+              >
+                <div className="px-5 py-3.5">
+                  <p className="text-xs text-slate-500 dark:text-slate-400">File nel dataset</p>
+                  <p className="mt-1 font-mono text-2xl font-semibold text-slate-900 tabular-nums dark:text-slate-100">
+                    {documents.length}
+                  </p>
+                </div>
+                <div className="px-5 py-3.5">
+                  <p className="text-xs text-slate-500 dark:text-slate-400">Classe prevalente</p>
+                  <p className="mt-1 truncate text-xl font-semibold text-slate-900 dark:text-slate-100">
+                    {latestInference?.predictedLabel ?? '—'}
+                  </p>
+                </div>
+                <div className="px-5 py-3.5">
+                  <p className="text-xs text-slate-500 dark:text-slate-400">Confidenza media</p>
+                  <p className="mt-1 font-mono text-2xl font-semibold text-slate-900 tabular-nums dark:text-slate-100">
+                    {averageConfidence !== null ? `${averageConfidence.toFixed(1)}%` : '—'}
+                  </p>
+                </div>
+                <div className="px-5 py-3.5">
+                  <p className="text-xs text-slate-500 dark:text-slate-400">Latenza ONNX</p>
+                  <p className="mt-1 font-mono text-2xl font-semibold text-slate-900 tabular-nums dark:text-slate-100">
+                    {latestInference ? `${latestInference.latencyMs.toFixed(2)} ms` : '—'}
+                  </p>
+                </div>
+              </section>
+
+              {/* Main 2-column split: Chart.js + Local Q&A */}
+              <div className="grid grid-cols-1 items-stretch gap-5 lg:grid-cols-12">
+                <div className="lg:col-span-7">
+                  <ChartsPanel
+                    mode={chartMode}
+                    onModeChange={setChartMode}
+                    distributionType={distributionType}
+                    onDistributionTypeChange={setDistributionType}
+                    liveHistory={liveHistory}
+                    latestInference={latestInference}
+                    activePreset={runtime?.preset ?? null}
+                    forecast={forecast}
+                    forecastDocName={forecastDocName}
+                    preferences={preferences}
+                    isLiveRunning={isLiveRunning}
+                    onToggleLive={() => setIsLiveRunning((v) => !v)}
+                    onTriggerSample={() => void triggerLiveInference()}
+                  />
+                </div>
+                <div className="lg:col-span-5">
+                  <QaPanel
+                    messages={messages}
+                    onAsk={handleAsk}
+                    onClearHistory={() => setMessages([])}
+                    isBusy={isAnswering || !runtime}
+                    documentCount={documents.length}
+                    activeModelName={activeModelLabel}
+                  />
+                </div>
+              </div>
+
+              {/* Compact drag and drop upload bar */}
+              <DropZone
+                compact
+                onFilesSelected={(files) => void handleFilesSelected(files)}
+                isProcessing={isProcessingFiles}
+                error={uploadError}
+              />
+
+              {/* Documents table */}
+              <DocumentsTable
+                documents={documents}
+                onInspect={(d) => setInspectedDocId(d.id)}
+                onRemove={(id) => void handleRemoveDocument(id)}
+                onClearAll={handleClearAllDocuments}
+                onLoadSamples={() => void handleLoadSamples()}
+                compact={preferences.density === 'compact'}
+              />
+            </>
+          )}
+
+          {activeNav === 'documents' && (
+            <div className="space-y-5">
+              <div>
+                <h1 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
+                  Caricamento e gestione documenti
+                </h1>
+                <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+                  Carica PDF, immagini, CSV, JSON, file di testo oppure importa direttamente un modello ONNX locale.
+                </p>
+              </div>
+
+              <DropZone
+                onFilesSelected={(files) => void handleFilesSelected(files)}
+                isProcessing={isProcessingFiles}
+                error={uploadError}
+              />
+
+              <DocumentsTable
+                documents={documents}
+                onInspect={(d) => setInspectedDocId(d.id)}
+                onRemove={(id) => void handleRemoveDocument(id)}
+                onClearAll={handleClearAllDocuments}
+                onLoadSamples={() => void handleLoadSamples()}
+                compact={preferences.density === 'compact'}
+              />
+            </div>
+          )}
+
+          {activeNav === 'charts' && (
+            <div className="space-y-5">
+              <div>
+                <h1 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
+                  Grafici interattivi Chart.js
+                </h1>
+                <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+                  Analisi in tempo reale delle inferenze ONNX, distribuzione delle classi, peso delle caratteristiche e previsione lineare.
+                </p>
+              </div>
+
+              <div className="min-h-[460px]">
+                <ChartsPanel
+                  expanded
+                  mode={chartMode}
+                  onModeChange={setChartMode}
+                  distributionType={distributionType}
+                  onDistributionTypeChange={setDistributionType}
+                  liveHistory={liveHistory}
+                  latestInference={latestInference}
+                  activePreset={runtime?.preset ?? null}
+                  forecast={forecast}
+                  forecastDocName={forecastDocName}
+                  preferences={preferences}
+                  isLiveRunning={isLiveRunning}
+                  onToggleLive={() => setIsLiveRunning((v) => !v)}
+                  onTriggerSample={() => void triggerLiveInference()}
+                />
+              </div>
+
+              <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+                <ChartsPanel
+                  mode="distribution"
+                  onModeChange={setChartMode}
+                  distributionType={distributionType}
+                  onDistributionTypeChange={setDistributionType}
+                  liveHistory={liveHistory}
+                  latestInference={latestInference}
+                  activePreset={runtime?.preset ?? null}
+                  forecast={forecast}
+                  forecastDocName={forecastDocName}
+                  preferences={preferences}
+                  isLiveRunning={isLiveRunning}
+                  onToggleLive={() => setIsLiveRunning((v) => !v)}
+                  onTriggerSample={() => void triggerLiveInference()}
+                />
+                <ChartsPanel
+                  mode="features"
+                  onModeChange={setChartMode}
+                  distributionType={distributionType}
+                  onDistributionTypeChange={setDistributionType}
+                  liveHistory={liveHistory}
+                  latestInference={latestInference}
+                  activePreset={runtime?.preset ?? null}
+                  forecast={forecast}
+                  forecastDocName={forecastDocName}
+                  preferences={preferences}
+                  isLiveRunning={isLiveRunning}
+                  onToggleLive={() => setIsLiveRunning((v) => !v)}
+                  onTriggerSample={() => void triggerLiveInference()}
+                />
+              </div>
+            </div>
+          )}
+
+          {activeNav === 'preferences' && (
+            <PreferencesPanel
+              preferences={preferences}
+              onChange={updatePreference}
+              onReset={handleResetPreferences}
+              onExportJson={handleExportJson}
+              onExportCsv={handleExportCsv}
+              onDownloadActiveOnnx={handleDownloadActiveOnnx}
+              onUploadCustomOnnx={(file) => void handleUploadCustomOnnx(file)}
+              customModelMeta={customModelMeta}
+              onClearCustomModel={handleClearCustomModel}
+            />
+          )}
+        </main>
+      </div>
+
+      <DocumentDrawer document={inspectedDoc} onClose={() => setInspectedDocId(null)} />
+    </div>
+  );
+}

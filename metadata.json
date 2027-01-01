@@ -1,0 +1,6 @@
+{
+  "name": "Decisio — Modello ONNX Locale",
+  "description": "Applicazione React e Vite con modello decisionale ONNX eseguito localmente nel browser, grafici interattivi Chart.js in tempo reale, caricamento drag and drop di PDF, immagini e testi, analisi predittiva con Q&A locale e pannello preferenze personalizzabile.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
