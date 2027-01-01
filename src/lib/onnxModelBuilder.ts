@@ -182,6 +182,8 @@ function makeWeights(
   classBiases: number[], // [4]
   riskWeights: number[], // [12]
   riskBias: number,
+  logitScale = 0.24,
+  riskScale = 0.22,
 ) {
   const inputDim = 16;
   const hiddenDim = 12;
@@ -195,11 +197,6 @@ function makeWeights(
       w1[f * hiddenDim + h] = neuron.weights[f] ?? 0;
     }
   }
-
-  // Calibrate output layer magnitudes so logits produce nuanced, interpretable
-  // probabilities across all 4 decision classes and smooth risk scores.
-  const logitScale = 0.24;
-  const riskScale = 0.22;
 
   const w2 = new Array<number>(hiddenDim * 4).fill(0);
   for (let h = 0; h < hiddenDim; h++) {
@@ -312,6 +309,93 @@ const priorityWeights = makeWeights(
   -0.5,
 );
 
+export const VISION_FEATURE_LABELS: string[] = [
+  'Ingombro sinistra',
+  'Ingombro centro',
+  'Ingombro destra',
+  'Pericolo caldo SX',
+  'Pericolo caldo C',
+  'Pericolo caldo DX',
+  'Spazio libero SX',
+  'Spazio libero C',
+  'Spazio libero DX',
+  'Parete scura SX',
+  'Parete scura DX',
+  'Bordi centro',
+  'Sbilanciamento SX→DX',
+  'Sbilanciamento DX→SX',
+  'Contrasto globale',
+  'Allerta frontale',
+];
+
+// Vision feature index map:
+// 0 occL, 1 occC, 2 occR, 3 hazL, 4 hazC, 5 hazR, 6 clearL, 7 clearC, 8 clearR,
+// 9 darkL, 10 darkR, 11 edgesC, 12 diffLR (L>R => go R), 13 diffRL (R>L => go L), 14 contrast, 15 alertC
+
+const arcadeVisionWeights = makeWeights(
+  [
+    { weights: { 2: 2.2, 5: 2.4, 10: 1.8, 13: 2.6, 6: 0.7 }, bias: -1.65 }, // h0: obstacle right -> go left
+    { weights: { 0: 2.2, 3: 2.4, 9: 1.8, 12: 2.6, 8: 0.7 }, bias: -1.65 }, // h1: obstacle left -> go right
+    { weights: { 7: 2.6, 1: -1.4, 4: -2.6, 15: -2.2 }, bias: 0.35 }, // h2: center open -> forward
+    { weights: { 4: 3.0, 15: 2.5, 1: 1.5, 11: 0.9 }, bias: -1.35 }, // h3: front hazard -> shield/brake
+    { weights: { 13: 2.8, 2: 1.5, 0: -1.4 }, bias: -1.55 }, // h4: left escape preference
+    { weights: { 12: 2.8, 0: 1.5, 2: -1.4 }, bias: -1.55 }, // h5: right escape preference
+    { weights: { 3: 2.4, 0: 1.2, 12: 1.2 }, bias: -0.9 }, // h6: red block left
+    { weights: { 5: 2.4, 2: 1.2, 13: 1.2 }, bias: -0.9 }, // h7: red block right
+    { weights: { 15: 2.6, 4: 2.4, 7: -1.3 }, bias: -1.25 }, // h8: emergency frontal cluster
+    { weights: { 7: 1.8, 6: 0.5, 8: 0.5, 15: -1.8 }, bias: 0.2 }, // h9: clean symmetric corridor
+    { weights: { 9: 2.6, 8: 1.1, 12: 1.3 }, bias: -1.35 }, // h10: dark barrier left
+    { weights: { 10: 2.6, 6: 1.1, 13: 1.3 }, bias: -1.35 }, // h11: dark barrier right
+  ],
+  [
+    // Sinistra
+    [2.6, -1.5, -0.4, -0.7, 2.0, -1.2, -1.2, 2.2, -0.7, -0.3, -1.1, 1.9],
+    // Avanza / Accelera
+    [-0.9, -0.9, 2.4, -2.0, -0.4, -0.4, -0.8, -0.8, -2.0, 1.9, -0.6, -0.6],
+    // Destra
+    [-1.5, 2.6, -0.4, -0.7, -1.2, 2.0, 2.2, -1.2, -0.7, -0.3, 1.9, -1.1],
+    // Frena / Scudo
+    [-0.4, -0.4, -1.5, 2.9, -0.4, -0.4, 0.2, 0.2, 2.7, -0.8, 0.1, 0.1],
+  ],
+  [0.0, 0.15, 0.0, -0.2],
+  [-0.2, -0.2, -1.8, 2.8, -0.3, -0.3, 0.4, 0.4, 2.6, -1.0, 0.3, 0.3],
+  -0.4,
+  0.14,
+  0.22,
+);
+
+const robotVisionWeights = makeWeights(
+  [
+    { weights: { 2: 2.1, 5: 2.2, 10: 2.4, 13: 2.6, 6: 0.8 }, bias: -1.65 }, // h0: wall right -> turn left
+    { weights: { 0: 2.1, 3: 2.2, 9: 2.4, 12: 2.6, 8: 0.8 }, bias: -1.65 }, // h1: wall left -> turn right
+    { weights: { 7: 2.7, 1: -1.4, 4: -2.8, 15: -2.2 }, bias: 0.35 }, // h2: clear hallway -> forward
+    { weights: { 4: 3.2, 15: 2.4, 1: 1.5, 11: 0.8 }, bias: -1.35 }, // h3: orange crate ahead -> stop
+    { weights: { 9: 2.8, 8: 1.2, 12: 1.5 }, bias: -1.4 }, // h4: dark barrier left + bright door right
+    { weights: { 10: 2.8, 6: 1.2, 13: 1.5 }, bias: -1.4 }, // h5: dark barrier right + bright door left
+    { weights: { 13: 2.7, 2: 1.3, 0: -1.4 }, bias: -1.55 }, // h6: left clearance
+    { weights: { 12: 2.7, 0: 1.3, 2: -1.4 }, bias: -1.55 }, // h7: right clearance
+    { weights: { 4: 2.8, 15: 2.6, 7: -1.3 }, bias: -1.25 }, // h8: imminent collision
+    { weights: { 7: 1.9, 6: 0.5, 8: 0.5, 4: -1.8 }, bias: 0.2 }, // h9: smooth corridor
+    { weights: { 3: 2.3, 12: 1.2, 0: 1.2 }, bias: -0.9 }, // h10: hazard left
+    { weights: { 5: 2.3, 13: 1.2, 2: 1.2 }, bias: -0.9 }, // h11: hazard right
+  ],
+  [
+    // Gira a sinistra
+    [2.5, -1.6, -0.4, -0.7, -1.4, 2.3, 2.0, -1.2, -0.7, -0.3, -1.0, 2.0],
+    // Avanza
+    [-0.9, -0.9, 2.4, -2.1, -0.5, -0.5, -0.4, -0.4, -2.1, 1.9, -0.6, -0.6],
+    // Gira a destra
+    [-1.6, 2.5, -0.4, -0.7, 2.3, -1.4, -1.2, 2.0, -0.7, -0.3, 2.0, -1.0],
+    // Stop / Retromarcia
+    [-0.4, -0.4, -1.6, 3.0, -0.2, -0.2, -0.4, -0.4, 2.8, -0.9, 0.2, 0.2],
+  ],
+  [0.0, 0.15, 0.0, -0.2],
+  [-0.2, -0.2, -1.9, 2.9, 0.1, 0.1, -0.4, -0.4, 2.7, -1.0, 0.3, 0.3],
+  -0.4,
+  0.14,
+  0.22,
+);
+
 export const ONNX_MODEL_PRESETS: OnnxModelPreset[] = [
   {
     id: 'risk-compliance',
@@ -364,7 +448,45 @@ export const ONNX_MODEL_PRESETS: OnnxModelPreset[] = [
     ...priorityWeights,
     featureLabels: FEATURE_LABELS,
   },
+  {
+    id: 'vision-arcade',
+    name: 'Guida Arcade (Visione)',
+    shortName: 'Arcade',
+    description:
+      'Modello ONNX per analizzare i 3 settori visivi (sinistra, centro, destra) di schermate di gioco e decidere la manovra ottimale.',
+    classes: [
+      { id: 'left', label: 'Sposta a sinistra', color: '#2563EB', description: 'Devia nella corsia sinistra libera.' },
+      { id: 'forward', label: 'Avanza / Accelera', color: '#16A34A', description: 'Traiettoria centrale pulita.' },
+      { id: 'right', label: 'Sposta a destra', color: '#0F766E', description: 'Devia nella corsia destra libera.' },
+      { id: 'brake', label: 'Frena / Scudo', color: '#DC2626', description: 'Barriera frontale ravvicinata.' },
+    ],
+    inputDim: 16,
+    hiddenDim: 12,
+    ...arcadeVisionWeights,
+    featureLabels: VISION_FEATURE_LABELS,
+  },
+  {
+    id: 'vision-robot',
+    name: 'Navigazione Robot (Visione)',
+    shortName: 'Robot',
+    description:
+      'Modello ONNX per camera di bordo di un robot mobile: valuta pareti scure, ostacoli colorati e varchi liberi in locale.',
+    classes: [
+      { id: 'turn_left', label: 'Gira a sinistra', color: '#2563EB', description: 'Spazio libero prevalente sul lato sinistro.' },
+      { id: 'forward', label: 'Avanza', color: '#16A34A', description: 'Corridoio frontale sgombro.' },
+      { id: 'turn_right', label: 'Gira a destra', color: '#0F766E', description: 'Passaggio sicuro individuato a destra.' },
+      { id: 'stop', label: 'Stop / Retromarcia', color: '#DC2626', description: 'Ostacolo frontale ad alto rischio di collisione.' },
+    ],
+    inputDim: 16,
+    hiddenDim: 12,
+    ...robotVisionWeights,
+    featureLabels: VISION_FEATURE_LABELS,
+  },
 ];
+
+export const DOCUMENT_MODEL_PRESETS = ONNX_MODEL_PRESETS.filter(
+  (p) => p.id !== 'vision-arcade' && p.id !== 'vision-robot',
+);
 
 export function getPresetById(id: string): OnnxModelPreset {
   return ONNX_MODEL_PRESETS.find((p) => p.id === id) ?? ONNX_MODEL_PRESETS[0];

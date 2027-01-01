@@ -19,7 +19,7 @@ ort.env.wasm.proxy = false;
 
 let wasmBinaryPromise: Promise<void> | null = null;
 
-async function ensureLocalWasmReady(): Promise<void> {
+export async function ensureLocalWasmReady(): Promise<void> {
   if (ort.env.wasm.wasmBinary) return;
   if (!wasmBinaryPromise) {
     wasmBinaryPromise = (async () => {

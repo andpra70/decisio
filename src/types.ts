@@ -1,6 +1,6 @@
 export type DocumentKind = 'pdf' | 'image' | 'text' | 'csv' | 'json';
 
-export type ModelPresetId = 'risk-compliance' | 'demand-forecast' | 'doc-priority' | 'custom';
+export type ModelPresetId = 'risk-compliance' | 'demand-forecast' | 'doc-priority' | 'vision-arcade' | 'vision-robot' | 'custom';
 
 export type AccentTheme = 'cobalt' | 'teal' | 'slate' | 'amber';
 export type DensityMode = 'compact' | 'standard' | 'comfortable';
@@ -8,7 +8,38 @@ export type ChartViewMode = 'realtime' | 'distribution' | 'features' | 'trend';
 export type DistributionChartType = 'bar' | 'radar' | 'doughnut';
 export type AnswerStyle = 'concise' | 'balanced' | 'detailed';
 export type ExecutionBackend = 'wasm' | 'auto';
-export type NavSection = 'overview' | 'documents' | 'charts' | 'preferences';
+export type NavSection =
+  | 'overview'
+  | 'models'
+  | 'inspector'
+  | 'player'
+  | 'train'
+  | 'documents'
+  | 'vision'
+  | 'custom-vision'
+  | 'graph-builder'
+  | 'charts'
+  | 'preferences';
+
+export type ModelInputModality = 'image' | 'text' | 'tabular' | 'audio';
+export type ModelOutputKind = 'classification' | 'detection' | 'manipulation' | 'qa_nlp' | 'asr_audio';
+
+export interface TrainedVisionModel {
+  id: string;
+  name: string;
+  baseModelId: string;
+  baseModelName: string;
+  labels: string[];
+  createdAt: number;
+  accuracy: number;
+  finalLoss: number;
+  sampleCount: number;
+  onnxBytes: Uint8Array;
+  inputDim: number;
+  hiddenDim: number;
+  modality?: ModelInputModality;
+  outputKind?: ModelOutputKind;
+}
 
 export interface ImageVisualMetrics {
   width: number;

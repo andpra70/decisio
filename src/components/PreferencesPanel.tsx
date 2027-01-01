@@ -10,7 +10,7 @@ import {
   ModelPresetId,
   UserPreferences,
 } from '../types';
-import { ONNX_MODEL_PRESETS } from '../lib/onnxModelBuilder';
+import { DOCUMENT_MODEL_PRESETS } from '../lib/onnxModelBuilder';
 import { formatFileSize } from '../lib/fileParsers';
 
 interface PreferencesPanelProps {
@@ -168,7 +168,7 @@ export function PreferencesPanel({
           </div>
 
           <div className="mt-4 space-y-2">
-            {ONNX_MODEL_PRESETS.map((preset) => {
+            {DOCUMENT_MODEL_PRESETS.map((preset) => {
               const active = preferences.activeModelId === preset.id;
               return (
                 <button

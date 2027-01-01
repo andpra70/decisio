@@ -1,14 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
+  Camera,
   FileStack,
   FileUp,
+  GraduationCap,
+  Layers,
   LayoutDashboard,
   Menu,
   Moon,
+  Network,
+  Play,
+  ScanSearch,
   SlidersHorizontal,
   Sun,
-  X,
+  Workflow,
 } from 'lucide-react';
 import {
   ChartViewMode,
@@ -20,6 +26,7 @@ import {
   NavSection,
   ParsedDocument,
   QaMessage,
+  TrainedVisionModel,
   UserPreferences,
 } from './types';
 import {
@@ -41,6 +48,21 @@ import { QaPanel } from './components/QaPanel';
 import { DocumentsTable } from './components/DocumentsTable';
 import { DocumentDrawer } from './components/DocumentDrawer';
 import { PreferencesPanel } from './components/PreferencesPanel';
+import { VisionSimulatorPanel } from './components/VisionSimulatorPanel';
+import { ExamplesBurgerDrawer } from './components/ExamplesBurgerDrawer';
+import { SystemGuideSection } from './components/SystemGuideSection';
+import { ModelInspectorPanel } from './components/ModelInspectorPanel';
+import { CustomVisionPanel } from './components/CustomVisionPanel';
+import { CognitiveGraphPanel } from './components/CognitiveGraphPanel';
+import { ModelSelectorPanel } from './components/ModelSelectorPanel';
+import { ModelPlayerPanel } from './components/ModelPlayerPanel';
+import { ModelTrainerPanel } from './components/ModelTrainerPanel';
+import {
+  buildUnifiedModelCatalog,
+  getOrBuildUnifiedOnnxBytes,
+  MODALITY_LABELS,
+} from './lib/unifiedModelRegistry';
+import { CSV_EXAMPLES, CsvExampleSpec, ImageScenarioSpec } from './lib/exampleDatasets';
 
 const PREFS_KEY = 'decisio_preferences_v1';
 const HISTORY_KEY = 'decisio_qa_history_v1';
@@ -77,7 +99,10 @@ function timeTickLabel(ts = Date.now()): string {
 export default function App() {
   const [preferences, setPreferences] = useState<UserPreferences>(loadSavedPreferences);
   const [activeNav, setActiveNav] = useState<NavSection>('overview');
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [examplesMenuOpen, setExamplesMenuOpen] = useState(false);
+  const [selectedVisionScenarioId, setSelectedVisionScenarioId] = useState<string | null>(null);
+  const [trainedVisionModels, setTrainedVisionModels] = useState<TrainedVisionModel[]>([]);
+  const [selectedUnifiedModelId, setSelectedUnifiedModelId] = useState<string>('preset:risk-compliance');
 
   const [documents, setDocuments] = useState<ParsedDocument[]>(() => createSampleDocuments());
   const [inspectedDocId, setInspectedDocId] = useState<string | null>(null);
@@ -500,6 +525,128 @@ export default function App() {
     setDistributionType(DEFAULT_PREFERENCES.distributionChartType);
   }, []);
 
+  const handleLoadCsvExample = useCallback(
+    async (example: CsvExampleSpec, askQuestion = false) => {
+      const file = new File([example.content], example.fileName, { type: 'text/csv' });
+      const parsed = await parseUploadedFile(file);
+      parsed.isSample = true;
+
+      const targetModel = example.recommendedModelId;
+      const nextPrefs: UserPreferences = { ...prefsRef.current, activeModelId: targetModel };
+      setPreferences(nextPrefs);
+
+      const rt = await loadPresetSession(targetModel, nextPrefs.executionBackend);
+      setRuntime(rt);
+
+      const nextDocs = [parsed, ...docsRef.current.filter((d) => d.name !== example.fileName)];
+      setActiveNav('overview');
+      setChartMode(targetModel === 'demand-forecast' ? 'trend' : 'distribution');
+      await evaluateAllWithRuntime(rt, nextDocs, nextPrefs, 'upload');
+
+      if (askQuestion) {
+        await handleAsk(example.suggestedQuestion);
+      }
+    },
+    [evaluateAllWithRuntime, handleAsk],
+  );
+
+  const handleLoadAllCsvExamples = useCallback(async () => {
+    setIsProcessingFiles(true);
+    try {
+      const files = CSV_EXAMPLES.map(
+        (ex) => new File([ex.content], ex.fileName, { type: 'text/csv' }),
+      );
+      const parsedList: ParsedDocument[] = [];
+      for (const file of files) {
+        const parsed = await parseUploadedFile(file);
+        parsed.isSample = true;
+        parsedList.push(parsed);
+      }
+      const existingNames = new Set(CSV_EXAMPLES.map((ex) => ex.fileName));
+      const nextDocs = [...parsedList, ...docsRef.current.filter((d) => !existingNames.has(d.name))];
+      setActiveNav('documents');
+      if (runtimeRef.current) {
+        await evaluateAllWithRuntime(runtimeRef.current, nextDocs, prefsRef.current, 'upload');
+      } else {
+        setDocuments(nextDocs);
+      }
+    } finally {
+      setIsProcessingFiles(false);
+    }
+  }, [evaluateAllWithRuntime]);
+
+  const handleOpenImageScenario = useCallback((scenario: ImageScenarioSpec) => {
+    setSelectedVisionScenarioId(scenario.id);
+    setActiveNav('vision');
+  }, []);
+
+  const handleLoadImageIntoDataset = useCallback(
+    async (url: string, fileName: string) => {
+      const res = await fetch(url);
+      const blob = await res.blob();
+      const file = new File([blob], fileName, { type: blob.type || 'image/jpeg' });
+      await handleFilesSelected([file]);
+      setActiveNav('documents');
+    },
+    [handleFilesSelected],
+  );
+
+  const handleInspectTrainedModel = useCallback(async (model: TrainedVisionModel) => {
+    try {
+      setModelError(null);
+      const rt = await loadCustomOnnxSession(`${model.name}.onnx`, model.onnxBytes);
+      setCustomModelMeta(rt.customMeta);
+      setRuntime(rt);
+      setSelectedUnifiedModelId(`trained:${model.id}`);
+      setPreferences((prev) => ({ ...prev, activeModelId: 'custom' }));
+      setActiveNav('inspector');
+    } catch (err) {
+      setModelError(
+        err instanceof Error
+          ? `Impossibile ispezionare il modello ${model.name}: ${err.message}`
+          : `Impossibile aprire ${model.name} in Inspector.`,
+      );
+    }
+  }, []);
+
+  const unifiedCatalog = useMemo(
+    () => buildUnifiedModelCatalog(trainedVisionModels, customModelMeta),
+    [trainedVisionModels, customModelMeta],
+  );
+
+  const activeUnifiedModel = useMemo(
+    () => unifiedCatalog.find((m) => m.id === selectedUnifiedModelId) ?? unifiedCatalog[0],
+    [unifiedCatalog, selectedUnifiedModelId],
+  );
+
+  const activeUnifiedBytes = useMemo(
+    () =>
+      getOrBuildUnifiedOnnxBytes(
+        activeUnifiedModel,
+        trainedVisionModels,
+        runtime && !runtime.preset ? runtime.modelBytes : null,
+      ),
+    [activeUnifiedModel, trainedVisionModels, runtime],
+  );
+
+  const handleSelectUnifiedModel = useCallback((id: string) => {
+    setSelectedUnifiedModelId(id);
+    if (id.startsWith('preset:')) {
+      const presetId = id.replace('preset:', '') as UserPreferences['activeModelId'];
+      setPreferences((prev) => ({ ...prev, activeModelId: presetId }));
+    }
+  }, []);
+
+  const handleModelRefined = useCallback(
+    (refined: TrainedVisionModel, activateImmediately: boolean) => {
+      setTrainedVisionModels((prev) => [refined, ...prev]);
+      if (activateImmediately) {
+        setSelectedUnifiedModelId(`trained:${refined.id}`);
+      }
+    },
+    [],
+  );
+
   const { forecast, docName: forecastDocName } = useMemo(() => pickPrimaryForecast(documents), [documents]);
 
   const inspectedDoc = useMemo(
@@ -514,8 +661,7 @@ export default function App() {
     return sum / scored.length;
   }, [documents, latestInference]);
 
-  const activeModelLabel =
-    runtime?.preset?.name ?? customModelMeta?.fileName ?? 'Modello ONNX locale';
+  const activeModelLabel = activeUnifiedModel?.name ?? runtime?.preset?.name ?? 'Modello ONNX locale';
 
   const densityPad =
     preferences.density === 'compact'
@@ -526,14 +672,28 @@ export default function App() {
 
   const navItems: Array<{ id: NavSection; label: string; icon: typeof LayoutDashboard }> = [
     { id: 'overview', label: 'Analisi', icon: LayoutDashboard },
+    { id: 'models', label: 'Scelta modello', icon: Layers },
+    { id: 'inspector', label: 'Inspector', icon: Network },
+    { id: 'player', label: 'Player', icon: Play },
+    { id: 'train', label: 'Addestra', icon: GraduationCap },
     { id: 'documents', label: 'Documenti', icon: FileStack },
+    { id: 'vision', label: 'Visione e Robot', icon: Camera },
+    { id: 'custom-vision', label: 'Custom Vision', icon: ScanSearch },
+    { id: 'graph-builder', label: 'Grafo Cognitivo', icon: Workflow },
     { id: 'charts', label: 'Grafici', icon: BarChart3 },
     { id: 'preferences', label: 'Preferenze', icon: SlidersHorizontal },
   ];
 
   const sectionTitles: Record<NavSection, string> = {
     overview: 'Analisi',
+    models: 'Scelta modello',
+    inspector: 'Inspector',
+    player: 'Player',
+    train: 'Addestra',
     documents: 'Documenti',
+    vision: 'Visione e Robot',
+    'custom-vision': 'Custom Vision',
+    'graph-builder': 'Grafo Cognitivo',
     charts: 'Grafici',
     preferences: 'Preferenze',
   };
@@ -592,66 +752,18 @@ export default function App() {
         </div>
       </aside>
 
-      {/* Mobile Navigation Drawer */}
-      {mobileMenuOpen && (
-        <div
-          className="fixed inset-0 z-50 flex bg-slate-950/40 lg:hidden"
-          onClick={() => setMobileMenuOpen(false)}
-        >
-          <aside
-            className="flex h-full w-64 flex-col bg-white p-4 dark:bg-slate-900"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="mb-4 flex items-center justify-between border-b border-slate-200 pb-3 dark:border-slate-800">
-              <span className="text-lg font-bold tracking-tight">Decisio</span>
-              <button
-                type="button"
-                onClick={() => setMobileMenuOpen(false)}
-                aria-label="Chiudi menu"
-                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <nav className="space-y-1">
-              {navItems.map((item) => {
-                const Icon = item.icon;
-                const active = activeNav === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => {
-                      setActiveNav(item.id);
-                      setMobileMenuOpen(false);
-                    }}
-                    className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2.5 text-sm font-medium ${
-                      active
-                        ? 'bg-accent-soft text-accent'
-                        : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
-                    }`}
-                  >
-                    <Icon className="h-4 w-4" />
-                    <span>{item.label}</span>
-                  </button>
-                );
-              })}
-            </nav>
-          </aside>
-        </div>
-      )}
-
       {/* Main Content Area */}
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="sticky top-0 z-20 flex h-15 items-center justify-between gap-8 border-b border-slate-200 bg-white/95 px-5 backdrop-blur-xs lg:px-6 dark:border-slate-800 dark:bg-slate-900/95">
           <div className="flex min-w-0 items-center gap-3">
             <button
               type="button"
-              onClick={() => setMobileMenuOpen(true)}
-              aria-label="Apri menu"
-              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-200 text-slate-600 lg:hidden dark:border-slate-700 dark:text-slate-300"
+              onClick={() => setExamplesMenuOpen(true)}
+              aria-label="Apri menu esempi e navigazione"
+              className="inline-flex h-9 items-center gap-2 shrink-0 whitespace-nowrap rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs font-medium text-slate-700 transition-colors hover:border-slate-300 hover:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
             >
               <Menu className="h-4 w-4" />
+              <span className="hidden sm:inline">Esempi</span>
             </button>
             <div className="flex items-center gap-2 text-sm whitespace-nowrap truncate">
               <span className="text-slate-500 dark:text-slate-400">Decisio</span>
@@ -705,6 +817,13 @@ export default function App() {
 
           {activeNav === 'overview' && (
             <>
+              <SystemGuideSection
+                onOpenExamples={() => setExamplesMenuOpen(true)}
+                onOpenVision={() => setActiveNav('vision')}
+                onOpenInspector={() => setActiveNav('inspector')}
+                onOpenPreferences={() => setActiveNav('preferences')}
+              />
+
               {/* Compact 4-metric KPI strip */}
               <section
                 aria-label="Metriche principali"
@@ -815,6 +934,36 @@ export default function App() {
             </div>
           )}
 
+          {activeNav === 'vision' && (
+            <VisionSimulatorPanel
+              preferences={preferences}
+              selectedScenarioId={selectedVisionScenarioId}
+              onScenarioConsumed={() => setSelectedVisionScenarioId(null)}
+              onSendImageToDataset={handleLoadImageIntoDataset}
+            />
+          )}
+
+          {activeNav === 'custom-vision' && (
+            <CustomVisionPanel
+              trainedModels={trainedVisionModels}
+              onModelTrained={(model) => setTrainedVisionModels((prev) => [model, ...prev])}
+              onDeleteModel={(id) =>
+                setTrainedVisionModels((prev) => prev.filter((m) => m.id !== id))
+              }
+              onInspectModel={handleInspectTrainedModel}
+              onOpenGraphBuilder={() => setActiveNav('graph-builder')}
+              isDark={preferences.theme === 'dark'}
+            />
+          )}
+
+          {activeNav === 'graph-builder' && (
+            <CognitiveGraphPanel
+              preferences={preferences}
+              trainedModels={trainedVisionModels}
+              onOpenCustomVision={() => setActiveNav('custom-vision')}
+            />
+          )}
+
           {activeNav === 'charts' && (
             <div className="space-y-5">
               <div>
@@ -880,6 +1029,116 @@ export default function App() {
             </div>
           )}
 
+          {activeNav === 'models' && (
+            <ModelSelectorPanel
+              catalog={unifiedCatalog}
+              selectedModel={activeUnifiedModel}
+              onSelectModel={handleSelectUnifiedModel}
+              onOpenInspector={(id) => {
+                handleSelectUnifiedModel(id);
+                setActiveNav('inspector');
+              }}
+              onOpenPlayer={(id) => {
+                handleSelectUnifiedModel(id);
+                setActiveNav('player');
+              }}
+              onOpenTrainer={(id) => {
+                handleSelectUnifiedModel(id);
+                setActiveNav('train');
+              }}
+            />
+          )}
+
+          {activeNav === 'player' && (
+            <ModelPlayerPanel
+              model={activeUnifiedModel}
+              onnxBytes={activeUnifiedBytes}
+              temperature={preferences.softmaxTemperature}
+              isDark={preferences.theme === 'dark'}
+              onOpenModels={() => setActiveNav('models')}
+              onOpenInspector={() => setActiveNav('inspector')}
+              onOpenTrainer={() => setActiveNav('train')}
+            />
+          )}
+
+          {activeNav === 'train' && (
+            <ModelTrainerPanel
+              model={activeUnifiedModel}
+              currentOnnxBytes={activeUnifiedBytes}
+              isDark={preferences.theme === 'dark'}
+              onModelRefined={handleModelRefined}
+              onOpenModels={() => setActiveNav('models')}
+              onOpenInspector={() => setActiveNav('inspector')}
+              onOpenPlayer={() => setActiveNav('player')}
+            />
+          )}
+
+          {activeNav === 'inspector' && (
+            <div className="space-y-4">
+              <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between dark:border-slate-800 dark:bg-slate-900">
+                <div className="min-w-0">
+                  <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    Modello selezionato · {MODALITY_LABELS[activeUnifiedModel.inputModality]} · {activeUnifiedModel.opset}
+                  </p>
+                  <p className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    {activeUnifiedModel.name}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setActiveNav('models')}
+                    className="inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs font-medium text-slate-700 hover:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                  >
+                    <Layers className="h-3.5 w-3.5" />
+                    <span>Cambia modello</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveNav('player')}
+                    className="btn-accent inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-medium"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    <span>Esegui nel Player</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveNav('train')}
+                    className="inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs font-medium text-slate-700 hover:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                  >
+                    <GraduationCap className="h-3.5 w-3.5" />
+                    <span>Addestra</span>
+                  </button>
+                </div>
+              </div>
+
+              <ModelInspectorPanel
+                key={activeUnifiedModel.id}
+                activeModelId={
+                  activeUnifiedModel.sourceKind === 'preset' && activeUnifiedModel.presetId
+                    ? activeUnifiedModel.presetId
+                    : 'custom'
+                }
+                latestInference={latestInference}
+                customModelBytes={
+                  activeUnifiedModel.sourceKind === 'preset' ? null : activeUnifiedBytes
+                }
+                customModelMeta={
+                  activeUnifiedModel.sourceKind === 'preset'
+                    ? null
+                    : {
+                        fileName: `${activeUnifiedModel.name}.onnx`,
+                        sizeBytes: activeUnifiedBytes.byteLength,
+                        inputNames: ['input'],
+                        outputNames: ['logits', 'risk_score'],
+                        inputShape: [1, activeUnifiedModel.inputDim],
+                        loadedAt: 0,
+                      }
+                }
+              />
+            </div>
+          )}
+
           {activeNav === 'preferences' && (
             <PreferencesPanel
               preferences={preferences}
@@ -895,6 +1154,17 @@ export default function App() {
           )}
         </main>
       </div>
+
+      <ExamplesBurgerDrawer
+        open={examplesMenuOpen}
+        onClose={() => setExamplesMenuOpen(false)}
+        activeNav={activeNav}
+        onNavigate={setActiveNav}
+        onLoadCsvExample={handleLoadCsvExample}
+        onLoadAllCsvExamples={handleLoadAllCsvExamples}
+        onOpenImageScenario={handleOpenImageScenario}
+        onLoadImageIntoDataset={handleLoadImageIntoDataset}
+      />
 
       <DocumentDrawer document={inspectedDoc} onClose={() => setInspectedDocId(null)} />
     </div>
