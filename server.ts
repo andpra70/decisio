@@ -8,6 +8,11 @@ import {
   getZooDownloadUrl,
   ZOO_DOWNLOAD_CATALOG,
 } from './src/lib/zooDownloadCatalog.ts';
+import {
+  OUTPUT_DATASETS,
+  parseRemoteLabelText,
+  type OutputDatasetId,
+} from './src/lib/zooOutputDatasets.ts';
 
 const PORT = Number(process.env.PORT ?? 3000);
 const isProduction = process.env.NODE_ENV === 'production';
@@ -21,6 +26,49 @@ async function startServer() {
     res.json({
       models: Object.values(ZOO_DOWNLOAD_CATALOG),
     });
+  });
+
+  // List verified output label datasets
+  app.get('/api/zoo-labels', (_req, res) => {
+    res.json({
+      datasets: Object.values(OUTPUT_DATASETS).filter((d) => d.id !== 'none'),
+    });
+  });
+
+  // Fetch & parse an allowlisted official class-label dataset from GitHub
+  const labelMemoryCache = new Map<string, { labels: string[]; colors: string[]; name: string }>();
+  app.get('/api/zoo-labels/:datasetId', async (req, res) => {
+    const datasetId = String(req.params.datasetId ?? '').trim() as OutputDatasetId;
+    const spec = OUTPUT_DATASETS[datasetId];
+    if (!spec || !spec.remoteUrl) {
+      res.status(404).json({ error: 'Dataset etichette non presente nella allowlist.' });
+      return;
+    }
+    const cached = labelMemoryCache.get(datasetId);
+    if (cached) {
+      res.json({ id: datasetId, ...cached, cached: true });
+      return;
+    }
+    try {
+      const controller = new AbortController();
+      const t = setTimeout(() => controller.abort(), 15_000);
+      const upstream = await fetch(spec.remoteUrl, {
+        headers: { 'User-Agent': 'Decisio-Local-ONNX-App/1.0' },
+        signal: controller.signal,
+      });
+      clearTimeout(t);
+      if (!upstream.ok) {
+        res.status(502).json({ error: `Errore download etichette (${upstream.status}).` });
+        return;
+      }
+      const rawText = await upstream.text();
+      const parsed = parseRemoteLabelText(datasetId, rawText);
+      const payload = { name: spec.name, labels: parsed.labels, colors: parsed.colors };
+      labelMemoryCache.set(datasetId, payload);
+      res.json({ id: datasetId, ...payload, cached: false });
+    } catch {
+      res.status(502).json({ error: 'Impossibile scaricare il dataset di etichette.' });
+    }
   });
 
   // Stream an allowlisted official ONNX binary from GitHub LFS directly to the client

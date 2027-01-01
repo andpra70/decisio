@@ -39,6 +39,7 @@ import {
 } from '../lib/opfsModelCache';
 import { formatBytesCompact, getZooDownloadEntry } from '../lib/zooDownloadCatalog';
 import { RealOnnxRunResult, runRealOnnxInference } from '../lib/realOnnxRunner';
+import { RealOutputVisualizer } from './RealOutputVisualizer';
 
 Chart.register(BarController, BarElement, CategoryScale, LinearScale, Tooltip);
 
@@ -230,6 +231,12 @@ export function ModelPlayerPanel({
       drawWaveform(waveCanvasRef.current, audioStats.waveform, isDark);
     }
   }, [model.inputModality, audioStats, isDark]);
+
+  useEffect(() => {
+    setRealOutput(null);
+    setOutput(null);
+    setError(null);
+  }, [model.id]);
 
   // Draw manipulation filter preview when applicable
   useEffect(() => {
@@ -941,72 +948,12 @@ export function ModelPlayerPanel({
 
           <div className="flex-1 space-y-4 p-5">
             {realOutput ? (
-              <>
-                <div className="grid grid-cols-3 divide-x divide-slate-200 rounded-lg border border-emerald-200 bg-emerald-50/50 dark:divide-slate-800 dark:border-emerald-900/50 dark:bg-emerald-950/20">
-                  <div className="p-3">
-                    <p className="text-[10px] text-slate-500">Top output</p>
-                    <p className="mt-0.5 truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
-                      {realOutput.topPredictions[0]?.label ??
-                        (realOutput.isImageOutput ? 'Immagine generata' : `${realOutput.outputs.length} tensori`)}
-                    </p>
-                  </div>
-                  <div className="p-3">
-                    <p className="text-[10px] text-slate-500">Confidenza / Shape</p>
-                    <p className="mt-0.5 font-mono text-sm font-semibold text-slate-900 tabular-nums dark:text-slate-100">
-                      {realOutput.topPredictions[0]
-                        ? `${(realOutput.topPredictions[0].prob * 100).toFixed(1)}%`
-                        : realOutput.outputImageDims
-                          ? `${realOutput.outputImageDims[0]}×${realOutput.outputImageDims[1]}`
-                          : `[${realOutput.outputs[0]?.dims.join('×') ?? ''}]`}
-                    </p>
-                  </div>
-                  <div className="p-3">
-                    <p className="text-[10px] text-slate-500">Latenza WASM reale</p>
-                    <p className="mt-0.5 font-mono text-sm font-semibold text-slate-900 tabular-nums dark:text-slate-100">
-                      {realOutput.latencyMs.toFixed(1)} ms
-                    </p>
-                  </div>
-                </div>
-
-                {realOutput.outputImageDataUrl && (
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <p className="mb-1 text-[10px] font-medium text-slate-500">Ingresso</p>
-                      <img src={imageUrl} alt="Ingresso" className="aspect-[4/3] w-full rounded-lg border border-slate-200 object-cover dark:border-slate-700" />
-                    </div>
-                    <div>
-                      <p className="mb-1 text-[10px] font-medium text-slate-500">
-                        Output reale ONNX ({realOutput.outputImageDims?.[0]}×{realOutput.outputImageDims?.[1]})
-                      </p>
-                      <img src={realOutput.outputImageDataUrl} alt="Output ONNX reale" className="aspect-[4/3] w-full rounded-lg border border-emerald-300 object-contain bg-slate-900" />
-                    </div>
-                  </div>
-                )}
-
-                {realOutput.topPredictions.length > 0 && (
-                  <div className="h-56 w-full rounded-lg border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-950/50">
-                    <canvas ref={chartCanvasRef} />
-                  </div>
-                )}
-
-                <div className="space-y-1.5 border-t border-slate-200 pt-3 text-[11px] dark:border-slate-800">
-                  <p className="font-semibold text-slate-700 dark:text-slate-300">Tensori reali I/O eseguiti</p>
-                  {realOutput.inputSummary.map((inp) => (
-                    <div key={`in-${inp.name}`} className="flex items-center justify-between gap-2 font-mono text-[10.5px] text-slate-600 dark:text-slate-400">
-                      <span className="truncate">IN · {inp.name} ({inp.type})</span>
-                      <span>[{inp.dims.join(', ')}]</span>
-                    </div>
-                  ))}
-                  {realOutput.outputs.map((out) => (
-                    <div key={`out-${out.name}`} className="flex items-center justify-between gap-2 font-mono text-[10.5px] text-slate-800 dark:text-slate-200">
-                      <span className="truncate">OUT · {out.name} ({out.type})</span>
-                      <span>
-                        [{out.dims.join(', ')}] · min {out.min.toFixed(2)} / max {out.max.toFixed(2)}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              </>
+              <RealOutputVisualizer
+                result={realOutput}
+                inputImageUrl={model.inputModality === 'image' ? imageUrl : undefined}
+                isDark={isDark}
+                onDatasetRefreshed={() => void executeModel()}
+              />
             ) : !output ? (
               <div className="flex h-64 items-center justify-center rounded-lg border border-dashed border-slate-300 px-6 text-center text-xs text-slate-500 dark:border-slate-700 dark:text-slate-400">
                 Nessuna inferenza eseguita ancora per {model.name}.

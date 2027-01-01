@@ -25,6 +25,13 @@ import {
   ZOO_DOWNLOAD_CATALOG,
 } from '../lib/zooDownloadCatalog';
 import { downloadOnnxModelBytes } from '../lib/onnxEngine';
+import {
+  getCachedOutputDatasetSync,
+  loadOutputDataset,
+  OUTPUT_DATASETS,
+  type LoadedOutputDataset,
+  type OutputDatasetId,
+} from '../lib/zooOutputDatasets';
 
 interface CacheManagerPanelProps {
   onCacheChanged: () => void;
@@ -52,7 +59,18 @@ export function CacheManagerPanel({
   const [dlProgress, setDlProgress] = useState<DownloadProgressInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [filterMode, setFilterMode] = useState<'all' | 'recommended' | 'cached'>('all');
+  const [labelDatasets, setLabelDatasets] = useState<Record<string, LoadedOutputDataset | null>>({});
+  const [loadingDatasetId, setLoadingDatasetId] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+
+  const refreshDatasets = useCallback(() => {
+    const next: Record<string, LoadedOutputDataset | null> = {};
+    for (const id of Object.keys(OUTPUT_DATASETS) as OutputDatasetId[]) {
+      if (id === 'none') continue;
+      next[id] = getCachedOutputDatasetSync(id);
+    }
+    setLabelDatasets(next);
+  }, []);
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -60,10 +78,24 @@ export function CacheManagerPanel({
       const [list, st] = await Promise.all([listCachedModels(), getOpfsCacheStats()]);
       setEntries(list);
       setStats(st);
+      refreshDatasets();
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [refreshDatasets]);
+
+  const handleDownloadDataset = async (datasetId: OutputDatasetId, force = false) => {
+    setLoadingDatasetId(datasetId);
+    setError(null);
+    try {
+      await loadOutputDataset(datasetId, force);
+      refreshDatasets();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Errore scaricamento dataset classi.');
+    } finally {
+      setLoadingDatasetId(null);
+    }
+  };
 
   useEffect(() => {
     void refresh();
@@ -463,6 +495,102 @@ export function CacheManagerPanel({
                   </tr>
                 );
               })}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* Output Class / Segmentation / Detection Label Datasets */}
+      <section className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+        <div className="border-b border-slate-200 px-5 py-3 dark:border-slate-800">
+          <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            Dataset di output (classi, segmenti e tag)
+          </h2>
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            Etichette reali scaricate automaticamente da GitHub al primo Play e salvate nella cache locale del browser per mostrare nomi e colori esatti.
+          </p>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:border-slate-800 dark:bg-slate-950/40 dark:text-slate-400">
+              <tr>
+                <th className="px-4 py-2.5">Dataset</th>
+                <th className="px-4 py-2.5">Tipo</th>
+                <th className="px-4 py-2.5">Anteprima etichette</th>
+                <th className="px-4 py-2.5">Stato</th>
+                <th className="px-4 py-2.5 text-right">Azione</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+              {Object.values(OUTPUT_DATASETS)
+                .filter((d) => d.id !== 'none')
+                .map((spec) => {
+                  const loaded = labelDatasets[spec.id];
+                  const isBusy = loadingDatasetId === spec.id;
+                  return (
+                    <tr key={spec.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
+                      <td className="px-4 py-2.5">
+                        <p className="font-semibold text-slate-900 dark:text-slate-100">{spec.name}</p>
+                        <p className="text-[10.5px] text-slate-500">{spec.sourceLabel}</p>
+                      </td>
+                      <td className="px-4 py-2.5 capitalize text-slate-600 dark:text-slate-400">
+                        {spec.kind}
+                      </td>
+                      <td className="px-4 py-2.5">
+                        {loaded && loaded.labels.length > 0 ? (
+                          <div className="flex flex-wrap items-center gap-1">
+                            {loaded.labels.slice(0, 4).map((lbl, idx) => (
+                              <span
+                                key={`${spec.id}-${idx}`}
+                                className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                              >
+                                {spec.kind === 'segmentation' && (
+                                  <span
+                                    className="h-2 w-2 rounded-xs"
+                                    style={{ backgroundColor: loaded.colors[idx] ?? '#2563eb' }}
+                                  />
+                                )}
+                                {lbl}
+                              </span>
+                            ))}
+                            {loaded.labels.length > 4 && (
+                              <span className="font-mono text-[10px] text-slate-400">
+                                +{loaded.labels.length - 4}
+                              </span>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-[11px] text-slate-400">Non ancora scaricato</span>
+                        )}
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-[11px]">
+                        {loaded && loaded.labels.length > 0 ? (
+                          <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                            {loaded.labels.length} voci
+                          </span>
+                        ) : (
+                          <span className="text-slate-400">{spec.expectedCount} attese</span>
+                        )}
+                      </td>
+                      <td className="px-4 py-2.5 text-right">
+                        {spec.remoteUrl ? (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleDownloadDataset(spec.id, Boolean(loaded))}
+                            className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-md border border-slate-200 bg-white px-2.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                          >
+                            <Download className="h-3 w-3" />
+                            <span>{isBusy ? 'Download…' : loaded ? 'Aggiorna' : 'Scarica'}</span>
+                          </button>
+                        ) : (
+                          <span className="text-[10.5px] text-slate-500">Integrato</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
             </tbody>
           </table>
         </div>
