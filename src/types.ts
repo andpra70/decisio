@@ -250,4 +250,7 @@ export interface CustomModelMeta {
   outputNames: string[];
   inputShape: number[];
   loadedAt: number;
+  modelDisplayName?: string;
+  classLabels?: string[];
+  featureLabels?: string[];
 }

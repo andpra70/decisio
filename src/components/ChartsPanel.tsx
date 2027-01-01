@@ -53,6 +53,7 @@ interface ChartsPanelProps {
   liveHistory: LiveMetricPoint[];
   latestInference: InferenceResult | null;
   activePreset: OnnxModelPreset | null;
+  customClassLabels?: string[];
   forecast: TrendForecast | null;
   forecastDocName: string;
   preferences: UserPreferences;
@@ -70,6 +71,7 @@ export function ChartsPanel({
   liveHistory,
   latestInference,
   activePreset,
+  customClassLabels,
   forecast,
   forecastDocName,
   preferences,
@@ -105,14 +107,19 @@ export function ChartsPanel({
 
   const classLabels = useMemo(() => {
     if (activePreset) return activePreset.classes.map((c) => c.label);
+    if (customClassLabels && customClassLabels.length > 0) {
+      const count = latestInference?.probabilities.length ?? customClassLabels.length;
+      return Array.from({ length: count }, (_, i) => customClassLabels[i] ?? `Classe ${i + 1}`);
+    }
     const count = latestInference?.probabilities.length ?? 4;
     return Array.from({ length: count }, (_, i) => `Classe ${i + 1}`);
-  }, [activePreset, latestInference]);
+  }, [activePreset, customClassLabels, latestInference]);
 
   const classColors = useMemo(() => {
     if (activePreset) return activePreset.classes.map((c) => c.color);
-    return ['#16A34A', '#2563EB', '#D97706', '#DC2626', '#7C3AED', '#0D9488'];
-  }, [activePreset]);
+    const palette = ['#16A34A', '#2563EB', '#D97706', '#DC2626', '#7C3AED', '#0D9488', '#DB2777', '#4F46E5'];
+    return classLabels.map((_, i) => palette[i % palette.length]);
+  }, [activePreset, classLabels]);
 
   useEffect(() => {
     const canvas = canvasRef.current;

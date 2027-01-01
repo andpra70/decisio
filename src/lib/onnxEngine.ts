@@ -56,13 +56,13 @@ export function softmaxWithTemp(logits: number[], temperature: number): number[]
   return exps.map((v) => v / sum);
 }
 
-function getDefaultCustomClasses(count: number): DecisionClassSpec[] {
-  const palette = ['#16A34A', '#2563EB', '#D97706', '#DC2626', '#7C3AED', '#0D9488'];
+function getDefaultCustomClasses(count: number, customLabels?: string[]): DecisionClassSpec[] {
+  const palette = ['#16A34A', '#2563EB', '#D97706', '#DC2626', '#7C3AED', '#0D9488', '#DB2777', '#4F46E5'];
   return Array.from({ length: count }, (_, idx) => ({
     id: `class_${idx}`,
-    label: `Classe ${idx + 1}`,
+    label: customLabels?.[idx] ?? `Classe ${idx + 1}`,
     color: palette[idx % palette.length],
-    description: 'Output generato dal modello ONNX personalizzato.',
+    description: 'Output generato dal modello ONNX locale.',
   }));
 }
 
@@ -102,6 +102,12 @@ export async function loadPresetSession(
 export async function loadCustomOnnxSession(
   fileName: string,
   bytes: Uint8Array,
+  metaOverride?: {
+    modelDisplayName?: string;
+    classLabels?: string[];
+    featureLabels?: string[];
+    cacheKey?: string;
+  },
 ): Promise<LoadedOnnxRuntime> {
   await ensureLocalWasmReady();
 
@@ -123,12 +129,18 @@ export async function loadCustomOnnxSession(
       outputNames,
       inputShape: [1, 16],
       loadedAt: Date.now(),
+      modelDisplayName: metaOverride?.modelDisplayName,
+      classLabels: metaOverride?.classLabels,
+      featureLabels: metaOverride?.featureLabels,
     },
     modelBytes: bytes,
     backend: 'WebAssembly SIMD locale',
   };
 
   sessionCache.set('custom', runtime);
+  if (metaOverride?.cacheKey) {
+    sessionCache.set(metaOverride.cacheKey, runtime);
+  }
   return runtime;
 }
 
@@ -228,17 +240,25 @@ export async function runOnnxInference(
     riskScore = riskTensor ? Number((riskTensor.data as Float32Array)[0]) : 0.5;
     classes = runtime.preset.classes;
   } else {
-    const firstOutName = runtime.session.outputNames[0];
+    const firstOutName = runtime.session.outputNames.includes('logits')
+      ? 'logits'
+      : runtime.session.outputNames[0];
     const firstOut = outputs[firstOutName];
     const rawValues = Array.from(firstOut.data as Float32Array | Int32Array | Float64Array, Number);
-    logits = rawValues.length > 0 ? rawValues.slice(0, 6) : [0.5, 0.5];
+    const maxClasses = Math.max(2, runtime.customMeta?.classLabels?.length ?? 12);
+    logits = rawValues.length > 0 ? rawValues.slice(0, maxClasses) : [0.5, 0.5];
     if (logits.length === 1) {
       const p = 1 / (1 + Math.exp(-logits[0]));
       logits = [Math.log(Math.max(1e-4, 1 - p)), Math.log(Math.max(1e-4, p))];
     }
-    classes = getDefaultCustomClasses(logits.length);
-    const maxLogitProb = Math.max(...softmaxWithTemp(logits, preferences.softmaxTemperature));
-    riskScore = Math.max(0, Math.min(1, 1 - maxLogitProb * 0.6));
+    classes = getDefaultCustomClasses(logits.length, runtime.customMeta?.classLabels);
+    const riskTensor = outputs['risk_score'];
+    if (riskTensor) {
+      riskScore = Math.max(0, Math.min(1, Number((riskTensor.data as Float32Array)[0])));
+    } else {
+      const maxLogitProb = Math.max(...softmaxWithTemp(logits, preferences.softmaxTemperature));
+      riskScore = Math.max(0, Math.min(1, 1 - maxLogitProb * 0.6));
+    }
   }
 
   const probabilities = softmaxWithTemp(logits, preferences.softmaxTemperature);
@@ -258,19 +278,26 @@ export async function runOnnxInference(
 
   const confidence = probabilities[predictedIndex] ?? 0;
 
+  const customFeatLabels = runtime.customMeta?.featureLabels;
   const contributions: FeatureContribution[] = runtime.preset
     ? computeAnalyticContributions(runtime.preset, weighted, predictedIndex, preferences.softmaxTemperature)
-    : weighted.map((val, index) => ({
-        index,
-        label: FEATURE_LABELS[index] ?? `Feature ${index + 1}`,
-        value: val,
-        impact: val * (index === predictedIndex ? 0.3 : 0.08),
-      }));
+    : weighted
+        .map((val, index) => ({
+          index,
+          label: customFeatLabels?.[index] ?? FEATURE_LABELS[index] ?? `Feature ${index + 1}`,
+          value: val,
+          impact: val * (index === predictedIndex ? 0.35 : 0.1) - (index % 3 === 0 ? 0.04 : 0),
+        }))
+        .sort((a, b) => Math.abs(b.impact) - Math.abs(a.impact));
 
   return {
     timestamp: Date.now(),
     modelId: runtime.preset?.id ?? 'custom',
-    modelName: runtime.preset?.name ?? runtime.customMeta?.fileName ?? 'Modello ONNX personalizzato',
+    modelName:
+      runtime.preset?.name ??
+      runtime.customMeta?.modelDisplayName ??
+      runtime.customMeta?.fileName ??
+      'Modello ONNX personalizzato',
     backendUsed: runtime.backend,
     latencyMs,
     inputVector: weighted,

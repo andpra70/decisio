@@ -32,12 +32,22 @@ import {
 import {
   clearCustomRuntime,
   downloadOnnxModelBytes,
-  getCustomRuntime,
   LoadedOnnxRuntime,
   loadCustomOnnxSession,
   loadPresetSession,
   runOnnxInference,
 } from './lib/onnxEngine';
+import {
+  clearOpfsCache,
+  getCachedModelBytes,
+  getOpfsCacheStats,
+  OpfsCacheStats,
+} from './lib/opfsModelCache';
+import {
+  InferenceProgressState,
+  LoadProgressState,
+  RuntimeProgressBar,
+} from './components/RuntimeProgressBar';
 import { aggregateFeatureVectors } from './lib/featureExtractor';
 import { isOnnxFile, parseUploadedFile } from './lib/fileParsers';
 import { answerQuestionLocally, pickPrimaryForecast } from './lib/localQaEngine';
@@ -52,6 +62,7 @@ import { VisionSimulatorPanel } from './components/VisionSimulatorPanel';
 import { ExamplesBurgerDrawer } from './components/ExamplesBurgerDrawer';
 import { SystemGuideSection } from './components/SystemGuideSection';
 import { ModelInspectorPanel } from './components/ModelInspectorPanel';
+import { ZooArchitectureInspector } from './components/ZooArchitectureInspector';
 import { CustomVisionPanel } from './components/CustomVisionPanel';
 import { CognitiveGraphPanel } from './components/CognitiveGraphPanel';
 import { ModelSelectorPanel } from './components/ModelSelectorPanel';
@@ -62,6 +73,7 @@ import {
   getOrBuildUnifiedOnnxBytes,
   MODALITY_LABELS,
 } from './lib/unifiedModelRegistry';
+import { getZooModelById } from './lib/onnxModelZoo';
 import { CSV_EXAMPLES, CsvExampleSpec, ImageScenarioSpec } from './lib/exampleDatasets';
 
 const PREFS_KEY = 'decisio_preferences_v1';
@@ -103,6 +115,7 @@ export default function App() {
   const [selectedVisionScenarioId, setSelectedVisionScenarioId] = useState<string | null>(null);
   const [trainedVisionModels, setTrainedVisionModels] = useState<TrainedVisionModel[]>([]);
   const [selectedUnifiedModelId, setSelectedUnifiedModelId] = useState<string>('preset:risk-compliance');
+  const [inspectorSubView, setInspectorSubView] = useState<'arch' | 'proxy'>('arch');
 
   const [documents, setDocuments] = useState<ParsedDocument[]>(() => createSampleDocuments());
   const [inspectedDocId, setInspectedDocId] = useState<string | null>(null);
@@ -115,6 +128,24 @@ export default function App() {
   const [latestInference, setLatestInference] = useState<InferenceResult | null>(null);
   const [liveHistory, setLiveHistory] = useState<LiveMetricPoint[]>([]);
   const [isLiveRunning, setIsLiveRunning] = useState<boolean>(preferences.liveMonitorEnabled);
+
+  const [loadProgress, setLoadProgress] = useState<LoadProgressState>({
+    active: false,
+    modelName: 'Rischio e Conformità',
+    stage: 'In attesa di inizializzazione…',
+    percent: 0,
+  });
+  const [inferenceProgress, setInferenceProgress] = useState<InferenceProgressState>({
+    active: false,
+    stage: 'Pronto',
+    percent: 0,
+  });
+  const [opfsStats, setOpfsStats] = useState<OpfsCacheStats>({
+    supported: typeof navigator !== 'undefined' && Boolean(navigator.storage?.getDirectory),
+    fileCount: 0,
+    totalBytes: 0,
+    keys: [],
+  });
 
   const [chartMode, setChartMode] = useState<ChartViewMode>(preferences.defaultChartView);
   const [distributionType, setDistributionType] = useState<DistributionChartType>(
@@ -197,67 +228,239 @@ export default function App() {
     [],
   );
 
-  // Re-evaluate all docs and aggregate vector using a given runtime
+  // Re-evaluate all docs and aggregate vector using a given runtime with live progress
   const evaluateAllWithRuntime = useCallback(
     async (
       activeRt: LoadedOnnxRuntime,
       targetDocs: ParsedDocument[],
       prefs: UserPreferences,
       source: LiveMetricPoint['source'] = 'inference',
+      resetHistory = false,
+      modelLabelOverride?: string,
     ) => {
+      const tStart = performance.now();
+      const totalSteps = Math.max(1, targetDocs.length + 1);
+      setInferenceProgress({
+        active: true,
+        stage: `Avvio inferenza su ${targetDocs.length} documenti…`,
+        percent: 8,
+        current: 0,
+        total: totalSteps,
+      });
+
       const updatedDocs: ParsedDocument[] = [];
-      for (const doc of targetDocs) {
+      for (let idx = 0; idx < targetDocs.length; idx++) {
+        const doc = targetDocs[idx];
+        const pct = Math.round(((idx + 0.5) / totalSteps) * 100);
+        setInferenceProgress({
+          active: true,
+          stage: `Inferenza su ${doc.name}`,
+          percent: pct,
+          current: idx + 1,
+          total: totalSteps,
+          elapsedMs: performance.now() - tStart,
+        });
         const inf = await runOnnxInference(activeRt, doc.featureVector, prefs, doc.name);
         updatedDocs.push({ ...doc, lastInference: inf });
+        await new Promise((r) => window.setTimeout(r, 0));
       }
       setDocuments(updatedDocs);
+
+      setInferenceProgress({
+        active: true,
+        stage: 'Aggregazione tensore globale…',
+        percent: 92,
+        current: totalSteps,
+        total: totalSteps,
+        elapsedMs: performance.now() - tStart,
+      });
 
       const agg = aggregateFeatureVectors(updatedDocs);
       const aggInf = await runOnnxInference(activeRt, agg, prefs, 'Dataset aggregato');
       setLatestInference(aggInf);
-      appendLiveMetric(aggInf, source);
+
+      const elapsedMs = Math.max(0.1, performance.now() - tStart);
+      if (resetHistory) {
+        const entropy = aggInf.probabilities.reduce(
+          (sum, p) => sum - (p > 1e-6 ? p * Math.log(p) : 0),
+          0,
+        );
+        const maxEntropy = Math.log(Math.max(2, aggInf.probabilities.length));
+        const coherence = Math.max(0, Math.min(100, (1 - entropy / maxEntropy) * 100));
+        const shortTag = (modelLabelOverride ?? aggInf.modelName).slice(0, 14);
+        setLiveHistory([
+          {
+            id: `pt_${Date.now()}_init`,
+            timestamp: aggInf.timestamp,
+            label: shortTag,
+            confidence: aggInf.confidence * 100,
+            riskScore: aggInf.riskScore * 100,
+            latencyMs: aggInf.latencyMs,
+            coherence,
+            source,
+          },
+        ]);
+      } else {
+        appendLiveMetric(aggInf, source, modelLabelOverride?.slice(0, 14));
+      }
+
+      setInferenceProgress({
+        active: false,
+        stage: `${aggInf.modelName} → ${aggInf.predictedLabel} (${(aggInf.confidence * 100).toFixed(1)}%)`,
+        percent: 100,
+        current: totalSteps,
+        total: totalSteps,
+        elapsedMs,
+      });
     },
     [appendLiveMetric],
   );
 
-  // Load/switch active local ONNX model
+  // Refresh OPFS cache stats on mount
+  useEffect(() => {
+    void getOpfsCacheStats().then(setOpfsStats);
+  }, []);
+
+  // Unified loader: whenever ANY model (preset, Git/Zoo, trained, uploaded) is selected,
+  // cache/retrieve its ONNX binary from OPFS, compile WASM session, and update all charts & scores.
+  const unifiedCatalog = useMemo(
+    () => buildUnifiedModelCatalog(trainedVisionModels, customModelMeta),
+    [trainedVisionModels, customModelMeta],
+  );
+
+  const activeUnifiedModel = useMemo(
+    () => unifiedCatalog.find((m) => m.id === selectedUnifiedModelId) ?? unifiedCatalog[0],
+    [unifiedCatalog, selectedUnifiedModelId],
+  );
+
+  const activeUnifiedBytes = useMemo(
+    () =>
+      getOrBuildUnifiedOnnxBytes(
+        activeUnifiedModel,
+        trainedVisionModels,
+        runtime && !runtime.preset ? runtime.modelBytes : null,
+      ),
+    [activeUnifiedModel, trainedVisionModels, runtime],
+  );
+
+  const trainedModelsRef = useRef(trainedVisionModels);
+  trainedModelsRef.current = trainedVisionModels;
+
   useEffect(() => {
     let cancelled = false;
+    const spec = activeUnifiedModel;
+    if (!spec) return;
 
-    async function initModel() {
+    async function loadSelectedModel() {
+      const t0 = performance.now();
       setModelError(null);
-      try {
-        let rt: LoadedOnnxRuntime;
-        if (preferences.activeModelId === 'custom') {
-          const existing = getCustomRuntime();
-          if (!existing) {
-            rt = await loadPresetSession('risk-compliance', preferences.executionBackend);
-          } else {
-            rt = existing;
-          }
-        } else {
-          rt = await loadPresetSession(preferences.activeModelId, preferences.executionBackend);
-        }
+      setLoadProgress({
+        active: true,
+        modelName: spec.name,
+        stage: 'Controllo cache OPFS…',
+        percent: 8,
+      });
 
+      try {
+        // 1. Check / store ONNX binary in OPFS cache
+        const cached = await getCachedModelBytes(
+          spec.id,
+          () =>
+            getOrBuildUnifiedOnnxBytes(
+              spec,
+              trainedModelsRef.current,
+              runtimeRef.current && !runtimeRef.current.preset
+                ? runtimeRef.current.modelBytes
+                : null,
+            ),
+          (stage, percent, detail) => {
+            if (!cancelled) {
+              setLoadProgress({
+                active: true,
+                modelName: spec.name,
+                stage,
+                percent,
+                detail,
+                elapsedMs: performance.now() - t0,
+              });
+            }
+          },
+        );
         if (cancelled) return;
+
+        // 2. Compile real ONNX Runtime WASM session
+        setLoadProgress({
+          active: true,
+          modelName: spec.name,
+          stage: 'Compilazione grafo ONNX Runtime (WASM)…',
+          percent: 78,
+          cacheOrigin: cached.origin,
+          sizeBytes: cached.bytes.byteLength,
+          elapsedMs: performance.now() - t0,
+        });
+
+        let rt: LoadedOnnxRuntime;
+        if (spec.sourceKind === 'preset' && spec.presetId) {
+          rt = await loadPresetSession(spec.presetId, prefsRef.current.executionBackend);
+        } else {
+          rt = await loadCustomOnnxSession(`${spec.name}.onnx`, cached.bytes, {
+            modelDisplayName: spec.name,
+            classLabels: spec.classLabels,
+            featureLabels: spec.featureLabels,
+            cacheKey: spec.id,
+          });
+        }
+        if (cancelled) return;
+
         setRuntime(rt);
-        await evaluateAllWithRuntime(rt, docsRef.current, prefsRef.current, 'inference');
+        runtimeRef.current = rt;
+        void getOpfsCacheStats().then((st) => {
+          if (!cancelled) setOpfsStats(st);
+        });
+
+        setLoadProgress({
+          active: false,
+          modelName: spec.name,
+          stage: 'Pronto',
+          percent: 100,
+          cacheOrigin: cached.origin,
+          sizeBytes: cached.bytes.byteLength,
+          elapsedMs: Math.max(0.1, performance.now() - t0),
+        });
+
+        // 3. Re-evaluate dataset immediately so ChartsPanel, KPIs, and Table update for THIS model
+        await evaluateAllWithRuntime(
+          rt,
+          docsRef.current,
+          prefsRef.current,
+          'inference',
+          true,
+          spec.shortName,
+        );
       } catch (err) {
         if (!cancelled) {
+          setLoadProgress({
+            active: false,
+            modelName: spec.name,
+            stage: 'Errore caricamento',
+            percent: 0,
+          });
           setModelError(
             err instanceof Error
-              ? `Errore inizializzazione ONNX locale: ${err.message}`
+              ? `Errore inizializzazione ONNX locale (${spec.name}): ${err.message}`
               : 'Impossibile avviare il motore ONNX locale.',
           );
         }
       }
     }
 
-    initModel();
+    void loadSelectedModel();
     return () => {
       cancelled = true;
     };
-  }, [preferences.activeModelId, preferences.executionBackend, evaluateAllWithRuntime]);
+    // Trigger whenever the chosen unified model or execution backend changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedUnifiedModelId, preferences.executionBackend, evaluateAllWithRuntime]);
 
   // Re-score swiftly when calibration sliders change
   useEffect(() => {
@@ -311,6 +514,9 @@ export default function App() {
       setPreferences((prev) => ({ ...prev, [key]: value }));
       if (key === 'defaultChartView') setChartMode(value as ChartViewMode);
       if (key === 'distributionChartType') setDistributionType(value as DistributionChartType);
+      if (key === 'activeModelId' && value !== 'custom') {
+        setSelectedUnifiedModelId(`preset:${String(value)}`);
+      }
     },
     [],
   );
@@ -322,11 +528,18 @@ export default function App() {
       try {
         const buffer = await file.arrayBuffer();
         const bytes = new Uint8Array(buffer);
-        const rt = await loadCustomOnnxSession(file.name, bytes);
+        const uploadId = `uploaded:${file.name}`;
+        await getCachedModelBytes(uploadId, () => bytes);
+        const rt = await loadCustomOnnxSession(file.name, bytes, {
+          modelDisplayName: file.name,
+          cacheKey: uploadId,
+        });
         setCustomModelMeta(rt.customMeta);
         setRuntime(rt);
+        setSelectedUnifiedModelId(uploadId);
         setPreferences((prev) => ({ ...prev, activeModelId: 'custom' }));
-        await evaluateAllWithRuntime(rt, docsRef.current, prefsRef.current, 'upload');
+        void getOpfsCacheStats().then(setOpfsStats);
+        await evaluateAllWithRuntime(rt, docsRef.current, prefsRef.current, 'upload', true, file.name);
       } catch (err) {
         setModelError(
           err instanceof Error
@@ -516,6 +729,7 @@ export default function App() {
   const handleClearCustomModel = useCallback(() => {
     clearCustomRuntime();
     setCustomModelMeta(null);
+    setSelectedUnifiedModelId('preset:risk-compliance');
     setPreferences((prev) => ({ ...prev, activeModelId: 'risk-compliance' }));
   }, []);
 
@@ -592,49 +806,27 @@ export default function App() {
   );
 
   const handleInspectTrainedModel = useCallback(async (model: TrainedVisionModel) => {
-    try {
-      setModelError(null);
-      const rt = await loadCustomOnnxSession(`${model.name}.onnx`, model.onnxBytes);
-      setCustomModelMeta(rt.customMeta);
-      setRuntime(rt);
-      setSelectedUnifiedModelId(`trained:${model.id}`);
-      setPreferences((prev) => ({ ...prev, activeModelId: 'custom' }));
-      setActiveNav('inspector');
-    } catch (err) {
-      setModelError(
-        err instanceof Error
-          ? `Impossibile ispezionare il modello ${model.name}: ${err.message}`
-          : `Impossibile aprire ${model.name} in Inspector.`,
-      );
-    }
+    setModelError(null);
+    setSelectedUnifiedModelId(`trained:${model.id}`);
+    setPreferences((prev) => ({ ...prev, activeModelId: 'custom' }));
+    setActiveNav('inspector');
   }, []);
-
-  const unifiedCatalog = useMemo(
-    () => buildUnifiedModelCatalog(trainedVisionModels, customModelMeta),
-    [trainedVisionModels, customModelMeta],
-  );
-
-  const activeUnifiedModel = useMemo(
-    () => unifiedCatalog.find((m) => m.id === selectedUnifiedModelId) ?? unifiedCatalog[0],
-    [unifiedCatalog, selectedUnifiedModelId],
-  );
-
-  const activeUnifiedBytes = useMemo(
-    () =>
-      getOrBuildUnifiedOnnxBytes(
-        activeUnifiedModel,
-        trainedVisionModels,
-        runtime && !runtime.preset ? runtime.modelBytes : null,
-      ),
-    [activeUnifiedModel, trainedVisionModels, runtime],
-  );
 
   const handleSelectUnifiedModel = useCallback((id: string) => {
     setSelectedUnifiedModelId(id);
+    setInspectorSubView('arch');
     if (id.startsWith('preset:')) {
       const presetId = id.replace('preset:', '') as UserPreferences['activeModelId'];
       setPreferences((prev) => ({ ...prev, activeModelId: presetId }));
+    } else {
+      setPreferences((prev) => ({ ...prev, activeModelId: 'custom' }));
     }
+  }, []);
+
+  const handleClearOpfsCache = useCallback(async () => {
+    await clearOpfsCache();
+    const st = await getOpfsCacheStats();
+    setOpfsStats(st);
   }, []);
 
   const handleModelRefined = useCallback(
@@ -642,6 +834,7 @@ export default function App() {
       setTrainedVisionModels((prev) => [refined, ...prev]);
       if (activateImmediately) {
         setSelectedUnifiedModelId(`trained:${refined.id}`);
+        setPreferences((prev) => ({ ...prev, activeModelId: 'custom' }));
       }
     },
     [],
@@ -815,6 +1008,14 @@ export default function App() {
             </div>
           )}
 
+          <RuntimeProgressBar
+            loadProgress={loadProgress}
+            inferenceProgress={inferenceProgress}
+            opfsStats={opfsStats}
+            onClearOpfsCache={() => void handleClearOpfsCache()}
+            compact={activeNav === 'overview' && !loadProgress.active && !inferenceProgress.active}
+          />
+
           {activeNav === 'overview' && (
             <>
               <SystemGuideSection
@@ -866,6 +1067,7 @@ export default function App() {
                     liveHistory={liveHistory}
                     latestInference={latestInference}
                     activePreset={runtime?.preset ?? null}
+                    customClassLabels={runtime?.customMeta?.classLabels ?? activeUnifiedModel.classLabels}
                     forecast={forecast}
                     forecastDocName={forecastDocName}
                     preferences={preferences}
@@ -985,6 +1187,7 @@ export default function App() {
                   liveHistory={liveHistory}
                   latestInference={latestInference}
                   activePreset={runtime?.preset ?? null}
+                  customClassLabels={runtime?.customMeta?.classLabels ?? activeUnifiedModel.classLabels}
                   forecast={forecast}
                   forecastDocName={forecastDocName}
                   preferences={preferences}
@@ -1003,6 +1206,7 @@ export default function App() {
                   liveHistory={liveHistory}
                   latestInference={latestInference}
                   activePreset={runtime?.preset ?? null}
+                  customClassLabels={runtime?.customMeta?.classLabels ?? activeUnifiedModel.classLabels}
                   forecast={forecast}
                   forecastDocName={forecastDocName}
                   preferences={preferences}
@@ -1018,6 +1222,7 @@ export default function App() {
                   liveHistory={liveHistory}
                   latestInference={latestInference}
                   activePreset={runtime?.preset ?? null}
+                  customClassLabels={runtime?.customMeta?.classLabels ?? activeUnifiedModel.classLabels}
                   forecast={forecast}
                   forecastDocName={forecastDocName}
                   preferences={preferences}
@@ -1073,71 +1278,159 @@ export default function App() {
             />
           )}
 
-          {activeNav === 'inspector' && (
-            <div className="space-y-4">
-              <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between dark:border-slate-800 dark:bg-slate-900">
-                <div className="min-w-0">
-                  <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                    Modello selezionato · {MODALITY_LABELS[activeUnifiedModel.inputModality]} · {activeUnifiedModel.opset}
-                  </p>
-                  <p className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    {activeUnifiedModel.name}
-                  </p>
-                </div>
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setActiveNav('models')}
-                    className="inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs font-medium text-slate-700 hover:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                  >
-                    <Layers className="h-3.5 w-3.5" />
-                    <span>Cambia modello</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setActiveNav('player')}
-                    className="btn-accent inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-medium"
-                  >
-                    <Play className="h-3.5 w-3.5" />
-                    <span>Esegui nel Player</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setActiveNav('train')}
-                    className="inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs font-medium text-slate-700 hover:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                  >
-                    <GraduationCap className="h-3.5 w-3.5" />
-                    <span>Addestra</span>
-                  </button>
-                </div>
-              </div>
+          {activeNav === 'inspector' && (() => {
+            const isZooModel = activeUnifiedModel.sourceKind === 'zoo' && Boolean(activeUnifiedModel.zooId);
+            const activeZooModel = isZooModel && activeUnifiedModel.zooId
+              ? getZooModelById(activeUnifiedModel.zooId)
+              : null;
+            const presetModels = unifiedCatalog.filter((m) => m.sourceKind === 'preset');
+            const trainedModels = unifiedCatalog.filter((m) => m.sourceKind === 'trained');
+            const zooModels = unifiedCatalog.filter((m) => m.sourceKind === 'zoo');
+            const uploadedModels = unifiedCatalog.filter((m) => m.sourceKind === 'uploaded');
 
-              <ModelInspectorPanel
-                key={activeUnifiedModel.id}
-                activeModelId={
-                  activeUnifiedModel.sourceKind === 'preset' && activeUnifiedModel.presetId
-                    ? activeUnifiedModel.presetId
-                    : 'custom'
-                }
-                latestInference={latestInference}
-                customModelBytes={
-                  activeUnifiedModel.sourceKind === 'preset' ? null : activeUnifiedBytes
-                }
-                customModelMeta={
-                  activeUnifiedModel.sourceKind === 'preset'
-                    ? null
-                    : {
-                        fileName: `${activeUnifiedModel.name}.onnx`,
-                        sizeBytes: activeUnifiedBytes.byteLength,
-                        inputNames: ['input'],
-                        outputNames: ['logits', 'risk_score'],
-                        inputShape: [1, activeUnifiedModel.inputDim],
-                        loadedAt: 0,
-                      }
-                }
-              />
-            </div>
-          )}
+            return (
+              <div className="space-y-4">
+                <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white px-5 py-3.5 lg:flex-row lg:items-center lg:justify-between dark:border-slate-800 dark:bg-slate-900">
+                  <div className="flex min-w-0 flex-1 flex-col gap-1 sm:flex-row sm:items-center sm:gap-3">
+                    <div className="min-w-0">
+                      <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                        Modello attivo · {MODALITY_LABELS[activeUnifiedModel.inputModality]} · {activeUnifiedModel.opset}
+                      </p>
+                      <p className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
+                        {activeUnifiedModel.name}
+                      </p>
+                    </div>
+                    <select
+                      aria-label="Seleziona modello da ispezionare"
+                      value={selectedUnifiedModelId}
+                      onChange={(e) => handleSelectUnifiedModel(e.target.value)}
+                      className="h-8 max-w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs font-medium text-slate-800 focus:border-blue-500 focus:outline-none sm:max-w-[270px] dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                    >
+                      <optgroup label="ONNX integrati">
+                        {presetModels.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.name}
+                          </option>
+                        ))}
+                      </optgroup>
+                      {trainedModels.length > 0 && (
+                        <optgroup label="Addestrati / Rifiniti">
+                          {trainedModels.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.name}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                      {uploadedModels.length > 0 && (
+                        <optgroup label="File .onnx importato">
+                          {uploadedModels.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.name}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                      <optgroup label="ONNX Model Zoo (Git)">
+                        {zooModels.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.name}
+                          </option>
+                        ))}
+                      </optgroup>
+                    </select>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {activeZooModel && (
+                      <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 dark:border-slate-700 dark:bg-slate-800">
+                        <button
+                          type="button"
+                          onClick={() => setInspectorSubView('arch')}
+                          className={`h-7 whitespace-nowrap rounded-md px-2.5 text-xs font-medium transition-colors ${
+                            inspectorSubView === 'arch'
+                              ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
+                              : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                          }`}
+                        >
+                          Architettura Git
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setInspectorSubView('proxy')}
+                          className={`h-7 whitespace-nowrap rounded-md px-2.5 text-xs font-medium transition-colors ${
+                            inspectorSubView === 'proxy'
+                              ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
+                              : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                          }`}
+                        >
+                          Grafo ONNX locale
+                        </button>
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setActiveNav('models')}
+                      className="inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs font-medium text-slate-700 hover:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                    >
+                      <Layers className="h-3.5 w-3.5" />
+                      <span>Catalogo</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveNav('player')}
+                      className="btn-accent inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-medium"
+                    >
+                      <Play className="h-3.5 w-3.5" />
+                      <span>Player</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveNav('train')}
+                      className="inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs font-medium text-slate-700 hover:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                    >
+                      <GraduationCap className="h-3.5 w-3.5" />
+                      <span>Addestra</span>
+                    </button>
+                  </div>
+                </div>
+
+                {activeZooModel && inspectorSubView === 'arch' ? (
+                  <ZooArchitectureInspector
+                    key={activeZooModel.id}
+                    zooModel={activeZooModel}
+                    onImportRealOnnx={(file) => void handleUploadCustomOnnx(file)}
+                    onShowLocalProxyGraph={() => setInspectorSubView('proxy')}
+                  />
+                ) : (
+                  <ModelInspectorPanel
+                    key={`${activeUnifiedModel.id}-${inspectorSubView}`}
+                    activeModelId={
+                      activeUnifiedModel.sourceKind === 'preset' && activeUnifiedModel.presetId
+                        ? activeUnifiedModel.presetId
+                        : 'custom'
+                    }
+                    latestInference={latestInference}
+                    customModelBytes={
+                      activeUnifiedModel.sourceKind === 'preset' ? null : activeUnifiedBytes
+                    }
+                    customModelMeta={
+                      activeUnifiedModel.sourceKind === 'preset'
+                        ? null
+                        : {
+                            fileName: `${activeUnifiedModel.name}.onnx`,
+                            sizeBytes: activeUnifiedBytes.byteLength,
+                            inputNames: ['input'],
+                            outputNames: ['logits', 'risk_score'],
+                            inputShape: [1, activeUnifiedModel.inputDim],
+                            loadedAt: 0,
+                          }
+                    }
+                  />
+                )}
+              </div>
+            );
+          })()}
 
           {activeNav === 'preferences' && (
             <PreferencesPanel

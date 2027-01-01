@@ -170,6 +170,11 @@ export function ModelPlayerPanel({
 
   // Execution state
   const [isRunning, setIsRunning] = useState(false);
+  const [inferProgress, setInferProgress] = useState<{
+    stage: string;
+    percent: number;
+    elapsedMs?: number;
+  }>({ stage: 'Pronto', percent: 0 });
   const [error, setError] = useState<string | null>(null);
   const [output, setOutput] = useState<UnifiedInferenceOutput | null>(null);
 
@@ -186,6 +191,7 @@ export function ModelPlayerPanel({
     setOutput(null);
     setError(null);
     setSectors(null);
+    setInferProgress({ stage: 'Modello pronto', percent: 0 });
   }, [model.id]);
 
   // Initialize default synthetic audio signal when entering an audio model
@@ -280,7 +286,9 @@ export function ModelPlayerPanel({
   const executeModel = async (overrides?: { imageUrl?: string; textContext?: string; seriesText?: string; audioVec?: number[] }) => {
     setIsRunning(true);
     setError(null);
+    const t0 = performance.now();
     try {
+      setInferProgress({ stage: `Estrazione feature (${MODALITY_LABELS[model.inputModality]})…`, percent: 22 });
       let vec: number[];
       if (model.inputModality === 'image') {
         const targetImg = overrides?.imageUrl ?? imageUrl;
@@ -315,9 +323,16 @@ export function ModelPlayerPanel({
         vec = encodeTabularSeriesTo16Features(nums);
       }
 
+      setInferProgress({ stage: `Esecuzione ONNX WASM (${model.inputShapeLabel})…`, percent: 62 });
       const res = await runUnifiedOnnxPrediction(model, onnxBytes, vec, temperature);
+      setInferProgress({
+        stage: `Inferenza completata · ${res.predictedLabel}`,
+        percent: 100,
+        elapsedMs: Math.max(0.1, performance.now() - t0),
+      });
       setOutput(res);
     } catch (err) {
+      setInferProgress({ stage: 'Errore inferenza', percent: 0 });
       setError(
         err instanceof Error ? `Errore inferenza Player: ${err.message}` : 'Errore esecuzione modello.',
       );
@@ -389,6 +404,30 @@ export function ModelPlayerPanel({
           className="rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-medium text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300"
         >
           {error}
+        </div>
+      )}
+
+      {(isRunning || inferProgress.percent > 0) && (
+        <div className="space-y-1 rounded-xl border border-slate-200 bg-white px-4 py-2.5 dark:border-slate-800 dark:bg-slate-900">
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span className="truncate font-medium text-slate-700 dark:text-slate-300">
+              {inferProgress.stage}
+            </span>
+            <span className="font-mono text-[11px] text-slate-500 tabular-nums shrink-0">
+              {typeof inferProgress.elapsedMs === 'number'
+                ? `${inferProgress.elapsedMs.toFixed(1)} ms · `
+                : ''}
+              {inferProgress.percent}%
+            </span>
+          </div>
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+            <div
+              className={`h-full rounded-full transition-all duration-150 ${
+                isRunning ? 'bg-indigo-600' : 'bg-emerald-600'
+              }`}
+              style={{ width: `${inferProgress.percent}%` }}
+            />
+          </div>
         </div>
       )}
 
