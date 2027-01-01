@@ -5,6 +5,7 @@ import {
   FileStack,
   FileUp,
   GraduationCap,
+  HardDrive,
   Layers,
   LayoutDashboard,
   Menu,
@@ -38,10 +39,12 @@ import {
   runOnnxInference,
 } from './lib/onnxEngine';
 import {
+  CachedModelEntry,
   clearOpfsCache,
   getCachedModelBytes,
   getOpfsCacheStats,
   OpfsCacheStats,
+  readCachedModelBytes,
 } from './lib/opfsModelCache';
 import {
   InferenceProgressState,
@@ -63,6 +66,7 @@ import { ExamplesBurgerDrawer } from './components/ExamplesBurgerDrawer';
 import { SystemGuideSection } from './components/SystemGuideSection';
 import { ModelInspectorPanel } from './components/ModelInspectorPanel';
 import { ZooArchitectureInspector } from './components/ZooArchitectureInspector';
+import { CacheManagerPanel } from './components/CacheManagerPanel';
 import { CustomVisionPanel } from './components/CustomVisionPanel';
 import { CognitiveGraphPanel } from './components/CognitiveGraphPanel';
 import { ModelSelectorPanel } from './components/ModelSelectorPanel';
@@ -116,6 +120,7 @@ export default function App() {
   const [trainedVisionModels, setTrainedVisionModels] = useState<TrainedVisionModel[]>([]);
   const [selectedUnifiedModelId, setSelectedUnifiedModelId] = useState<string>('preset:risk-compliance');
   const [inspectorSubView, setInspectorSubView] = useState<'arch' | 'proxy'>('arch');
+  const [activeRealZoo, setActiveRealZoo] = useState<{ zooId: string; bytes: Uint8Array } | null>(null);
 
   const [documents, setDocuments] = useState<ParsedDocument[]>(() => createSampleDocuments());
   const [inspectedDocId, setInspectedDocId] = useState<string | null>(null);
@@ -143,7 +148,10 @@ export default function App() {
   const [opfsStats, setOpfsStats] = useState<OpfsCacheStats>({
     supported: typeof navigator !== 'undefined' && Boolean(navigator.storage?.getDirectory),
     fileCount: 0,
+    realModelCount: 0,
     totalBytes: 0,
+    quotaBytes: null,
+    usageBytes: null,
     keys: [],
   });
 
@@ -823,11 +831,69 @@ export default function App() {
     }
   }, []);
 
-  const handleClearOpfsCache = useCallback(async () => {
-    await clearOpfsCache();
+  const refreshOpfsStats = useCallback(async () => {
     const st = await getOpfsCacheStats();
     setOpfsStats(st);
   }, []);
+
+  // Automatically load cached real Zoo `.onnx` bytes whenever a `zoo:*` model is selected
+  useEffect(() => {
+    let cancelled = false;
+    if (activeUnifiedModel.sourceKind !== 'zoo' || !activeUnifiedModel.zooId) {
+      return;
+    }
+    const zooId = activeUnifiedModel.zooId;
+    if (activeRealZoo?.zooId === zooId) return;
+    void readCachedModelBytes(`zoo-real:${zooId}`).then((bytes) => {
+      if (cancelled) return;
+      if (bytes && bytes.byteLength > 0) {
+        setActiveRealZoo({ zooId, bytes });
+        setInspectorSubView('proxy');
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeUnifiedModel.sourceKind, activeUnifiedModel.zooId, activeRealZoo?.zooId]);
+
+  const handleRealZooDownloaded = useCallback(
+    (zooId: string, bytes: Uint8Array) => {
+      setActiveRealZoo({ zooId, bytes });
+      setInspectorSubView('proxy');
+      void refreshOpfsStats();
+    },
+    [refreshOpfsStats],
+  );
+
+  const handleOpenCachedEntry = useCallback(
+    async (entry: CachedModelEntry, targetNav: 'inspector' | 'player') => {
+      if (entry.source === 'zoo-real') {
+        const zooId = entry.zooId ?? entry.modelId.replace(/^zoo-real:/, '').replace(/^zoo-real_/, '');
+        const bytes = await readCachedModelBytes(entry.modelId);
+        if (bytes) setActiveRealZoo({ zooId, bytes });
+        setSelectedUnifiedModelId(`zoo:${zooId}`);
+        setPreferences((prev) => ({ ...prev, activeModelId: 'custom' }));
+        setInspectorSubView('proxy');
+        setActiveNav(targetNav);
+        return;
+      }
+      if (entry.modelId.startsWith('preset:')) {
+        handleSelectUnifiedModel(entry.modelId);
+      } else if (entry.modelId.startsWith('trained:')) {
+        handleSelectUnifiedModel(entry.modelId);
+      } else if (entry.modelId.startsWith('zoo:')) {
+        handleSelectUnifiedModel(entry.modelId);
+      }
+      setActiveNav(targetNav);
+    },
+    [handleSelectUnifiedModel],
+  );
+
+  const handleClearOpfsCache = useCallback(async () => {
+    await clearOpfsCache();
+    setActiveRealZoo(null);
+    await refreshOpfsStats();
+  }, [refreshOpfsStats]);
 
   const handleModelRefined = useCallback(
     (refined: TrainedVisionModel, activateImmediately: boolean) => {
@@ -869,6 +935,7 @@ export default function App() {
     { id: 'inspector', label: 'Inspector', icon: Network },
     { id: 'player', label: 'Player', icon: Play },
     { id: 'train', label: 'Addestra', icon: GraduationCap },
+    { id: 'cache', label: 'Cache', icon: HardDrive },
     { id: 'documents', label: 'Documenti', icon: FileStack },
     { id: 'vision', label: 'Visione e Robot', icon: Camera },
     { id: 'custom-vision', label: 'Custom Vision', icon: ScanSearch },
@@ -883,6 +950,7 @@ export default function App() {
     inspector: 'Inspector',
     player: 'Player',
     train: 'Addestra',
+    cache: 'Cache modelli',
     documents: 'Documenti',
     vision: 'Visione e Robot',
     'custom-vision': 'Custom Vision',
@@ -921,7 +989,12 @@ export default function App() {
                 }`}
               >
                 <Icon className="h-4 w-4 shrink-0" />
-                <span>{item.label}</span>
+                <span className="flex-1 text-left">{item.label}</span>
+                {item.id === 'cache' && opfsStats.realModelCount > 0 && (
+                  <span className="font-mono text-[11px] font-semibold text-blue-700 tabular-nums dark:text-blue-400">
+                    {opfsStats.realModelCount}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -1258,11 +1331,34 @@ export default function App() {
             <ModelPlayerPanel
               model={activeUnifiedModel}
               onnxBytes={activeUnifiedBytes}
+              realOnnxBytes={
+                activeUnifiedModel.sourceKind === 'zoo' &&
+                activeUnifiedModel.zooId &&
+                activeRealZoo?.zooId === activeUnifiedModel.zooId
+                  ? activeRealZoo.bytes
+                  : null
+              }
               temperature={preferences.softmaxTemperature}
               isDark={preferences.theme === 'dark'}
+              onRealModelDownloaded={handleRealZooDownloaded}
               onOpenModels={() => setActiveNav('models')}
               onOpenInspector={() => setActiveNav('inspector')}
               onOpenTrainer={() => setActiveNav('train')}
+            />
+          )}
+
+          {activeNav === 'cache' && (
+            <CacheManagerPanel
+              onCacheChanged={() => {
+                void refreshOpfsStats();
+                if (activeRealZoo) {
+                  void readCachedModelBytes(`zoo-real:${activeRealZoo.zooId}`).then((b) => {
+                    if (!b) setActiveRealZoo(null);
+                  });
+                }
+              }}
+              onInspectModel={(entry) => void handleOpenCachedEntry(entry, 'inspector')}
+              onPlayModel={(entry) => void handleOpenCachedEntry(entry, 'player')}
             />
           )}
 
@@ -1364,7 +1460,7 @@ export default function App() {
                               : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
                           }`}
                         >
-                          Grafo ONNX locale
+                          {activeRealZoo?.zooId === activeZooModel.id ? 'Grafo ONNX reale' : 'Grafo WASM locale'}
                         </button>
                       </div>
                     )}
@@ -1399,35 +1495,46 @@ export default function App() {
                   <ZooArchitectureInspector
                     key={activeZooModel.id}
                     zooModel={activeZooModel}
+                    isRealCached={activeRealZoo?.zooId === activeZooModel.id}
                     onImportRealOnnx={(file) => void handleUploadCustomOnnx(file)}
+                    onRealModelDownloaded={handleRealZooDownloaded}
                     onShowLocalProxyGraph={() => setInspectorSubView('proxy')}
                   />
-                ) : (
-                  <ModelInspectorPanel
-                    key={`${activeUnifiedModel.id}-${inspectorSubView}`}
-                    activeModelId={
-                      activeUnifiedModel.sourceKind === 'preset' && activeUnifiedModel.presetId
-                        ? activeUnifiedModel.presetId
-                        : 'custom'
-                    }
-                    latestInference={latestInference}
-                    customModelBytes={
-                      activeUnifiedModel.sourceKind === 'preset' ? null : activeUnifiedBytes
-                    }
-                    customModelMeta={
-                      activeUnifiedModel.sourceKind === 'preset'
-                        ? null
-                        : {
-                            fileName: `${activeUnifiedModel.name}.onnx`,
-                            sizeBytes: activeUnifiedBytes.byteLength,
-                            inputNames: ['input'],
-                            outputNames: ['logits', 'risk_score'],
-                            inputShape: [1, activeUnifiedModel.inputDim],
-                            loadedAt: 0,
-                          }
-                    }
-                  />
-                )}
+                ) : (() => {
+                  const realBytesForActive =
+                    activeZooModel && activeRealZoo?.zooId === activeZooModel.id
+                      ? activeRealZoo.bytes
+                      : null;
+                  const bytesToInspect =
+                    realBytesForActive ??
+                    (activeUnifiedModel.sourceKind === 'preset' ? null : activeUnifiedBytes);
+                  return (
+                    <ModelInspectorPanel
+                      key={`${activeUnifiedModel.id}-${inspectorSubView}-${realBytesForActive ? 'real' : 'proxy'}`}
+                      activeModelId={
+                        activeUnifiedModel.sourceKind === 'preset' && activeUnifiedModel.presetId
+                          ? activeUnifiedModel.presetId
+                          : 'custom'
+                      }
+                      latestInference={latestInference}
+                      customModelBytes={bytesToInspect}
+                      customModelMeta={
+                        activeUnifiedModel.sourceKind === 'preset' && !realBytesForActive
+                          ? null
+                          : {
+                              fileName: realBytesForActive
+                                ? `${activeZooModel?.id ?? activeUnifiedModel.name}.onnx (reale GitHub)`
+                                : `${activeUnifiedModel.name}.onnx`,
+                              sizeBytes: (bytesToInspect ?? activeUnifiedBytes).byteLength,
+                              inputNames: ['input'],
+                              outputNames: ['logits', 'risk_score'],
+                              inputShape: [1, activeUnifiedModel.inputDim],
+                              loadedAt: 0,
+                            }
+                      }
+                    />
+                  );
+                })()}
               </div>
             );
           })()}

@@ -1,11 +1,21 @@
 import { useMemo, useRef, useState } from 'react';
-import { ExternalLink, Upload } from 'lucide-react';
+import { Download, ExternalLink, Upload, X } from 'lucide-react';
 import { OnnxZooModel } from '../lib/onnxModelZoo';
 import { ArchBlock, getZooArchitectureBlueprint } from '../lib/zooArchitectureGraphs';
+import {
+  formatBytesCompact,
+  getZooDownloadEntry,
+} from '../lib/zooDownloadCatalog';
+import {
+  DownloadProgressInfo,
+  downloadZooModelToCache,
+} from '../lib/opfsModelCache';
 
 interface ZooArchitectureInspectorProps {
   zooModel: OnnxZooModel;
+  isRealCached?: boolean;
   onImportRealOnnx: (file: File) => void;
+  onRealModelDownloaded: (zooId: string, bytes: Uint8Array) => void;
   onShowLocalProxyGraph: () => void;
 }
 
@@ -20,18 +30,56 @@ const KIND_STYLE: Record<ArchBlock['kind'], { stroke: string; badge: string; lab
 
 export function ZooArchitectureInspector({
   zooModel,
+  isRealCached = false,
   onImportRealOnnx,
+  onRealModelDownloaded,
   onShowLocalProxyGraph,
 }: ZooArchitectureInspectorProps) {
   const blueprint = useMemo(() => getZooArchitectureBlueprint(zooModel), [zooModel]);
+  const downloadSpec = useMemo(() => getZooDownloadEntry(zooModel.id), [zooModel.id]);
+
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [pinnedId, setPinnedId] = useState<string | null>(blueprint.blocks[2]?.id ?? blueprint.blocks[0]?.id ?? null);
+  const [isDownloading, setIsDownloading] = useState(false);
+  const [dlProgress, setDlProgress] = useState<DownloadProgressInfo | null>(null);
+  const [dlError, setDlError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
+
+  const handleDownloadReal = async () => {
+    if (!downloadSpec?.available || isDownloading) return;
+    setDlError(null);
+    setIsDownloading(true);
+    const controller = new AbortController();
+    abortRef.current = controller;
+    try {
+      const res = await downloadZooModelToCache(
+        zooModel.id,
+        zooModel.name,
+        {
+          opset: downloadSpec.opset,
+          inputShape: zooModel.inputShape,
+          outputSummary: zooModel.outputSummary,
+        },
+        (info) => setDlProgress(info),
+        controller.signal,
+      );
+      onRealModelDownloaded(zooModel.id, res.bytes);
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') {
+        setDlError('Download annullato.');
+      } else {
+        setDlError(err instanceof Error ? err.message : 'Errore durante il download del modello.');
+      }
+    } finally {
+      setIsDownloading(false);
+      abortRef.current = null;
+    }
+  };
 
   const activeId = hoveredId ?? pinnedId ?? blueprint.blocks[0]?.id;
   const activeBlock = blueprint.blocks.find((b) => b.id === activeId) ?? blueprint.blocks[0];
 
-  // Layout blocks horizontally with wrapping spacing
   const blockW = 164;
   const blockH = 74;
   const gapX = 36;
@@ -50,54 +98,117 @@ export function ZooArchitectureInspector({
 
   return (
     <div className="space-y-4">
-      {/* Honest explanation banner about offline mode vs real Git LFS download */}
-      <div className="flex flex-col gap-3 rounded-xl border border-amber-200 bg-amber-50/70 px-5 py-3.5 text-xs text-amber-950 lg:flex-row lg:items-center lg:justify-between dark:border-amber-900/50 dark:bg-amber-950/25 dark:text-amber-100">
-        <div className="space-y-1 max-w-3xl">
-          <p className="font-semibold">
-            Perché vedi lo schema architetturale e non i pesi scaricati da GitHub?
-          </p>
-          <p className="leading-relaxed text-amber-900/90 dark:text-amber-200/90">
-            L’app lavora in modalità <strong>100% locale offline</strong> e non scarica automaticamente i pesi reali (spesso 50–500 MB su Git LFS) da <span className="font-mono text-[11px]">github.com/onnx/models</span>. Per le simulazioni WASM usa un grafo proxy leggero (<span className="font-mono text-[11px]">16→12→K</span>), mentre qui sotto vedi l’<strong>architettura reale di riferimento di {zooModel.name}</strong>. Puoi anche scaricare manualmente il file <span className="font-mono text-[11px]">.onnx</span> dal repo e importarlo qui per ispezionarne i nodi binari veri.
-          </p>
+      {/* Download real GitHub ONNX model banner */}
+      <div className="space-y-3 rounded-xl border border-blue-200 bg-blue-50/60 px-5 py-4 text-xs text-slate-800 dark:border-blue-900/50 dark:bg-blue-950/25 dark:text-slate-100">
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+          <div className="space-y-1 max-w-3xl">
+            <p className="font-semibold text-slate-900 dark:text-slate-100">
+              {isRealCached
+                ? `Modello reale ${downloadSpec?.fileName ?? zooModel.name} già salvato nella cache OPFS`
+                : `Scarica il vero file .onnx da GitHub (${zooModel.name})`}
+            </p>
+            <p className="leading-relaxed text-slate-600 dark:text-slate-300">
+              {downloadSpec?.available ? (
+                <>
+                  File ufficiale: <span className="font-mono text-[11px]">{downloadSpec.fileName}</span>{' '}
+                  (<strong>{formatBytesCompact(downloadSpec.sizeBytes)}</strong>, {downloadSpec.opset}). Una volta scaricato viene salvato nella <strong>cache OPFS</strong> locale, l’Inspector apre il <strong>grafo binario reale</strong> nodo per nodo e il Player esegue l’inferenza WASM vera su quei pesi.
+                </>
+              ) : (
+                <>
+                  {downloadSpec?.note ?? 'File non disponibile nella cartella validated/ di onnx/models.'} Puoi importare manualmente un file <span className="font-mono text-[11px]">.onnx</span> locale.
+                </>
+              )}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {downloadSpec?.available && !isDownloading && (
+              <button
+                type="button"
+                onClick={() => void handleDownloadReal()}
+                className="btn-accent inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 text-xs font-medium"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>
+                  {isRealCached
+                    ? `Riscarica .onnx (${formatBytesCompact(downloadSpec.sizeBytes)})`
+                    : `Scarica .onnx reale (${formatBytesCompact(downloadSpec.sizeBytes)})`}
+                </span>
+              </button>
+            )}
+            {isDownloading && (
+              <button
+                type="button"
+                onClick={() => abortRef.current?.abort()}
+                className="inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg border border-red-300 bg-white px-3 text-xs font-medium text-red-700 hover:bg-red-50 dark:border-red-800 dark:bg-slate-900 dark:text-red-300"
+              >
+                <X className="h-3.5 w-3.5" />
+                <span>Annulla</span>
+              </button>
+            )}
+            <a
+              href={zooModel.repoUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-300 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              <span>GitHub</span>
+            </a>
+            <button
+              type="button"
+              onClick={() => fileRef.current?.click()}
+              className="inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-300 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              <span>Importa locale</span>
+            </button>
+            <input
+              ref={fileRef}
+              type="file"
+              accept=".onnx"
+              className="sr-only"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) onImportRealOnnx(f);
+                e.target.value = '';
+              }}
+            />
+            <button
+              type="button"
+              onClick={onShowLocalProxyGraph}
+              className="inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-300 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+            >
+              <span>{isRealCached ? 'Apri grafo reale' : 'Grafo WASM locale'}</span>
+            </button>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <a
-            href={zooModel.repoUrl}
-            target="_blank"
-            rel="noreferrer"
-            className="inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg border border-amber-300 bg-white px-3 text-xs font-medium text-amber-900 hover:bg-amber-50 dark:border-amber-800 dark:bg-slate-900 dark:text-amber-200"
-          >
-            <ExternalLink className="h-3.5 w-3.5" />
-            <span>Apri su GitHub</span>
-          </a>
-          <button
-            type="button"
-            onClick={() => fileRef.current?.click()}
-            className="btn-accent inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 text-xs font-medium"
-          >
-            <Upload className="h-3.5 w-3.5" />
-            <span>Importa .onnx reale</span>
-          </button>
-          <input
-            ref={fileRef}
-            type="file"
-            accept=".onnx"
-            className="sr-only"
-            onChange={(e) => {
-              const f = e.target.files?.[0];
-              if (f) onImportRealOnnx(f);
-              e.target.value = '';
-            }}
-          />
-          <button
-            type="button"
-            onClick={onShowLocalProxyGraph}
-            className="inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-300 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
-          >
-            <span>Vedi grafo WASM locale</span>
-          </button>
-        </div>
+        {/* Live download progress bar */}
+        {isDownloading && dlProgress && (
+          <div className="space-y-1.5 border-t border-blue-200/80 pt-3 dark:border-blue-900/50">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-medium text-blue-900 dark:text-blue-200">
+              <span>{dlProgress.stage}</span>
+              <span className="font-mono tabular-nums">
+                {formatBytesCompact(dlProgress.receivedBytes)} / {formatBytesCompact(dlProgress.totalBytes)}
+                {dlProgress.speedMBps ? ` · ${dlProgress.speedMBps.toFixed(1)} MB/s` : ''}
+                {` · ${Math.round(dlProgress.percent)}%`}
+              </span>
+            </div>
+            <div className="h-2 w-full overflow-hidden rounded-full bg-blue-200/70 dark:bg-blue-950">
+              <div
+                className="h-full rounded-full bg-blue-600 transition-all duration-150 dark:bg-blue-400"
+                style={{ width: `${Math.max(2, Math.min(100, dlProgress.percent))}%` }}
+              />
+            </div>
+          </div>
+        )}
+
+        {dlError && (
+          <p className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-300">
+            {dlError}
+          </p>
+        )}
       </div>
 
       {/* KPI Strip */}
@@ -121,15 +232,15 @@ export function ZooArchitectureInspector({
           </p>
         </div>
         <div className="px-4 py-3">
-          <p className="text-xs text-slate-500 dark:text-slate-400">Uscita</p>
-          <p className="mt-0.5 truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
-            {zooModel.outputSummary}
+          <p className="text-xs text-slate-500 dark:text-slate-400">Peso file .onnx</p>
+          <p className="mt-0.5 font-mono text-sm font-semibold text-slate-900 dark:text-slate-100">
+            {downloadSpec?.available ? formatBytesCompact(downloadSpec.sizeBytes) : 'n/d'}
           </p>
         </div>
         <div className="px-4 py-3">
           <p className="text-xs text-slate-500 dark:text-slate-400">Opset</p>
           <p className="mt-0.5 font-mono text-sm font-semibold text-slate-900 dark:text-slate-100">
-            {zooModel.opset}
+            {downloadSpec?.opset ?? zooModel.opset}
           </p>
         </div>
       </section>
@@ -139,7 +250,7 @@ export function ZooArchitectureInspector({
         <section className="flex flex-col rounded-xl border border-slate-200 bg-white lg:col-span-8 dark:border-slate-800 dark:bg-slate-900">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-5 py-3 dark:border-slate-800">
             <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-              {blueprint.title}
+              {blueprint.title} (schema architetturale)
             </span>
             <span className="text-[11px] text-slate-500 dark:text-slate-400">
               Passa il mouse o clicca su un blocco per ispezionare
@@ -161,7 +272,6 @@ export function ZooArchitectureInspector({
                 </marker>
               </defs>
 
-              {/* Sequential edges */}
               {blueprint.blocks.slice(0, -1).map((b, i) => {
                 const next = blueprint.blocks[i + 1];
                 const p1 = positions.get(b.id);
@@ -181,7 +291,6 @@ export function ZooArchitectureInspector({
                 );
               })}
 
-              {/* Residual / Skip connections */}
               {blueprint.blocks.map((b) => {
                 if (!b.skipTo) return null;
                 const p1 = positions.get(b.id);
@@ -213,7 +322,6 @@ export function ZooArchitectureInspector({
                 );
               })}
 
-              {/* Blocks */}
               {blueprint.blocks.map((b) => {
                 const pos = positions.get(b.id);
                 if (!pos) return null;
@@ -269,7 +377,6 @@ export function ZooArchitectureInspector({
           </div>
         </section>
 
-        {/* Detail card */}
         <aside className="rounded-xl border border-slate-200 bg-white p-5 lg:col-span-4 dark:border-slate-800 dark:bg-slate-900">
           {activeBlock && (
             <div className="space-y-3 text-xs">
@@ -302,9 +409,9 @@ export function ZooArchitectureInspector({
               </dl>
 
               <div className="border-t border-slate-200 pt-3 text-[11px] text-slate-500 dark:border-slate-800 dark:text-slate-400">
-                <p className="font-medium text-slate-700 dark:text-slate-300">Percorso sul repo ufficiale</p>
+                <p className="font-medium text-slate-700 dark:text-slate-300">Percorso ufficiale GitHub</p>
                 <p className="mt-0.5 break-all font-mono text-[10px]">
-                  validated/{zooModel.repoPath}
+                  validated/{downloadSpec?.relativePath || zooModel.repoPath}
                 </p>
               </div>
             </div>

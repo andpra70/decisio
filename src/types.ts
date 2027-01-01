@@ -14,6 +14,7 @@ export type NavSection =
   | 'inspector'
   | 'player'
   | 'train'
+  | 'cache'
   | 'documents'
   | 'vision'
   | 'custom-vision'

@@ -9,11 +9,13 @@ import {
   type ChartConfiguration,
 } from 'chart.js';
 import {
+  Download,
   GraduationCap,
   Layers,
   Network,
   Play,
   Upload,
+  X,
 } from 'lucide-react';
 import {
   computeAudioFeaturesFromSamples,
@@ -31,14 +33,22 @@ import {
 import { extractCustomVisionFeatures } from '../lib/customVisionTrainer';
 import { extractSectorMetricsFromCanvas, SectorMetrics } from '../lib/visionDecisionEngine';
 import { IMAGE_SCENARIOS } from '../lib/exampleDatasets';
+import {
+  DownloadProgressInfo,
+  downloadZooModelToCache,
+} from '../lib/opfsModelCache';
+import { formatBytesCompact, getZooDownloadEntry } from '../lib/zooDownloadCatalog';
+import { RealOnnxRunResult, runRealOnnxInference } from '../lib/realOnnxRunner';
 
 Chart.register(BarController, BarElement, CategoryScale, LinearScale, Tooltip);
 
 interface ModelPlayerPanelProps {
   model: UnifiedModelSpec;
   onnxBytes: Uint8Array;
+  realOnnxBytes?: Uint8Array | null;
   temperature: number;
   isDark: boolean;
+  onRealModelDownloaded?: (zooId: string, bytes: Uint8Array) => void;
   onOpenModels: () => void;
   onOpenInspector: () => void;
   onOpenTrainer: () => void;
@@ -139,8 +149,10 @@ function renderFilteredPreview(
 export function ModelPlayerPanel({
   model,
   onnxBytes,
+  realOnnxBytes = null,
   temperature,
   isDark,
+  onRealModelDownloaded,
   onOpenModels,
   onOpenInspector,
   onOpenTrainer,
@@ -177,6 +189,16 @@ export function ModelPlayerPanel({
   }>({ stage: 'Pronto', percent: 0 });
   const [error, setError] = useState<string | null>(null);
   const [output, setOutput] = useState<UnifiedInferenceOutput | null>(null);
+  const [realOutput, setRealOutput] = useState<RealOnnxRunResult | null>(null);
+
+  // Real GitHub download state
+  const [isDownloadingReal, setIsDownloadingReal] = useState(false);
+  const [dlProgress, setDlProgress] = useState<DownloadProgressInfo | null>(null);
+  const dlAbortRef = useRef<AbortController | null>(null);
+  const zooDownloadSpec = useMemo(
+    () => (model.sourceKind === 'zoo' && model.zooId ? getZooDownloadEntry(model.zooId) : null),
+    [model.sourceKind, model.zooId],
+  );
 
   const imgInputRef = useRef<HTMLInputElement | null>(null);
   const audioInputRef = useRef<HTMLInputElement | null>(null);
@@ -216,10 +238,26 @@ export function ModelPlayerPanel({
     }
   }, [model.inputModality, model.outputKind, imageUrl, model.id, output]);
 
-  // Chart.js probability bars
+  // Chart.js probability bars (real ONNX top-K or proxy output)
   useEffect(() => {
     const canvas = chartCanvasRef.current;
-    if (!canvas || !output) return;
+    const realBars = realOutput?.topPredictions;
+    const activeBars =
+      realBars && realBars.length > 0
+        ? realBars.map((p, idx) => ({
+            label: p.label,
+            pct: Number((p.prob * 100).toFixed(1)),
+            isTop: idx === 0,
+          }))
+        : output
+          ? output.probabilities.map((p, idx) => ({
+              label: p.label,
+              pct: Number((p.prob * 100).toFixed(1)),
+              isTop: idx === output.predictedIndex,
+            }))
+          : null;
+
+    if (!canvas || !activeBars) return;
     if (chartRef.current) {
       chartRef.current.destroy();
       chartRef.current = null;
@@ -231,16 +269,16 @@ export function ModelPlayerPanel({
     const cfg: ChartConfiguration<'bar'> = {
       type: 'bar',
       data: {
-        labels: output.probabilities.map((p) => p.label),
+        labels: activeBars.map((b) => b.label),
         datasets: [
           {
             label: 'Probabilità (%)',
-            data: output.probabilities.map((p) => Number((p.prob * 100).toFixed(1))),
-            backgroundColor: output.probabilities.map((_, idx) =>
-              idx === output.predictedIndex ? '#2563eb' : isDark ? '#334155' : '#cbd5e1',
+            data: activeBars.map((b) => b.pct),
+            backgroundColor: activeBars.map((b) =>
+              b.isTop ? '#2563eb' : isDark ? '#334155' : '#cbd5e1',
             ),
             borderRadius: 6,
-            barThickness: 22,
+            barThickness: 20,
           },
         ],
       },
@@ -279,15 +317,39 @@ export function ModelPlayerPanel({
         chartRef.current = null;
       }
     };
-  }, [output, isDark]);
+  }, [output, realOutput, isDark]);
 
   const parsedSeriesValues = useMemo(() => parseSeriesText(seriesText), [seriesText]);
 
-  const executeModel = async (overrides?: { imageUrl?: string; textContext?: string; seriesText?: string; audioVec?: number[] }) => {
+  const executeModel = async (overrides?: { imageUrl?: string; textContext?: string; seriesText?: string; audioVec?: number[]; forceRealBytes?: Uint8Array }) => {
     setIsRunning(true);
     setError(null);
     const t0 = performance.now();
+    const activeRealBytes = overrides?.forceRealBytes ?? (model.sourceKind === 'zoo' ? realOnnxBytes : null);
+
     try {
+      // Run REAL official downloaded ONNX binary when available!
+      if (activeRealBytes && activeRealBytes.byteLength > 0) {
+        const res = await runRealOnnxInference({
+          cacheKey: model.id,
+          onnxBytes: activeRealBytes,
+          zooId: model.zooId,
+          imageUrl: overrides?.imageUrl ?? imageUrl,
+          textInput: `${overrides?.textContext ?? textContext} ${textQuery}`.trim(),
+          onProgress: (stage, percent) =>
+            setInferProgress({ stage, percent, elapsedMs: performance.now() - t0 }),
+        });
+        setRealOutput(res);
+        setOutput(null);
+        setInferProgress({
+          stage: `Inferenza reale completata (${res.rawSummaryText})`,
+          percent: 100,
+          elapsedMs: res.latencyMs,
+        });
+        return;
+      }
+
+      setRealOutput(null);
       setInferProgress({ stage: `Estrazione feature (${MODALITY_LABELS[model.inputModality]})…`, percent: 22 });
       let vec: number[];
       if (model.inputModality === 'image') {
@@ -338,6 +400,39 @@ export function ModelPlayerPanel({
       );
     } finally {
       setIsRunning(false);
+    }
+  };
+
+  const handleDownloadAndPlay = async () => {
+    if (!model.zooId || !zooDownloadSpec?.available || isDownloadingReal) return;
+    setError(null);
+    setIsDownloadingReal(true);
+    const controller = new AbortController();
+    dlAbortRef.current = controller;
+    try {
+      const res = await downloadZooModelToCache(
+        model.zooId,
+        model.name,
+        {
+          opset: zooDownloadSpec.opset,
+          inputShape: model.inputShapeLabel,
+          outputSummary: model.outputSummary,
+        },
+        (info) => setDlProgress(info),
+        controller.signal,
+      );
+      onRealModelDownloaded?.(model.zooId, res.bytes);
+      await executeModel({ forceRealBytes: res.bytes });
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') {
+        setError('Download annullato.');
+      } else {
+        setError(err instanceof Error ? err.message : 'Errore durante il download del modello.');
+      }
+    } finally {
+      setIsDownloadingReal(false);
+      setDlProgress(null);
+      dlAbortRef.current = null;
     }
   };
 
@@ -397,6 +492,66 @@ export function ModelPlayerPanel({
           </button>
         </div>
       </div>
+
+      {/* Real ONNX status / download banner for Zoo models */}
+      {model.sourceKind === 'zoo' && zooDownloadSpec?.available && (
+        <div className={`space-y-2.5 rounded-xl border px-4 py-3 text-xs ${
+          realOnnxBytes
+            ? 'border-emerald-200 bg-emerald-50/70 text-emerald-950 dark:border-emerald-900/50 dark:bg-emerald-950/25 dark:text-emerald-100'
+            : 'border-blue-200 bg-blue-50/70 text-blue-950 dark:border-blue-900/50 dark:bg-blue-950/25 dark:text-blue-100'
+        }`}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="font-semibold">
+                {realOnnxBytes
+                  ? `Modalità reale attiva · ${zooDownloadSpec.fileName} (${formatBytesCompact(realOnnxBytes.byteLength)})`
+                  : `Modello reale disponibile su GitHub · ${zooDownloadSpec.fileName} (${formatBytesCompact(zooDownloadSpec.sizeBytes)})`}
+              </p>
+              <p className="text-[11px] opacity-85">
+                {realOnnxBytes
+                  ? 'Premendo “Esegui modello” il browser esegue in WebAssembly il vero grafo ONNX scaricato dalla cache OPFS.'
+                  : 'Attualmente è pronto il proxy leggero locale. Scarica il file reale per eseguire Play direttamente sui pesi ufficiali.'}
+              </p>
+            </div>
+            {!realOnnxBytes && !isDownloadingReal && (
+              <button
+                type="button"
+                onClick={() => void handleDownloadAndPlay()}
+                className="btn-accent inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 text-xs font-medium"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>Scarica ed esegui reale</span>
+              </button>
+            )}
+            {isDownloadingReal && (
+              <button
+                type="button"
+                onClick={() => dlAbortRef.current?.abort()}
+                className="inline-flex h-8 items-center gap-1 rounded-lg border border-red-300 bg-white px-2.5 text-xs font-medium text-red-700"
+              >
+                <X className="h-3.5 w-3.5" />
+                <span>Annulla</span>
+              </button>
+            )}
+          </div>
+          {isDownloadingReal && dlProgress && (
+            <div className="space-y-1">
+              <div className="flex justify-between font-mono text-[10px]">
+                <span>{dlProgress.stage}</span>
+                <span>
+                  {formatBytesCompact(dlProgress.receivedBytes)} / {formatBytesCompact(dlProgress.totalBytes)} ({Math.round(dlProgress.percent)}%)
+                </span>
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-blue-200 dark:bg-blue-950">
+                <div
+                  className="h-full rounded-full bg-blue-600 transition-all duration-150"
+                  style={{ width: `${Math.max(2, dlProgress.percent)}%` }}
+                />
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {error && (
         <div
@@ -776,14 +931,83 @@ export function ModelPlayerPanel({
               Uscita ({OUTPUT_KIND_LABELS[model.outputKind]})
             </h2>
             <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              {output
-                ? `${output.backend} · ${output.tensorShape} · ${output.latencyMs.toFixed(2)} ms`
-                : 'Premi “Esegui modello” per ottenere il risultato ONNX reale.'}
+              {realOutput
+                ? `${realOutput.backend} · ${realOutput.latencyMs.toFixed(1)} ms${realOutput.sessionCreateMs > 0 ? ` (compile ${realOutput.sessionCreateMs.toFixed(0)} ms)` : ''}`
+                : output
+                  ? `${output.backend} · ${output.tensorShape} · ${output.latencyMs.toFixed(2)} ms`
+                  : 'Premi “Esegui modello” per ottenere il risultato ONNX reale.'}
             </p>
           </div>
 
           <div className="flex-1 space-y-4 p-5">
-            {!output ? (
+            {realOutput ? (
+              <>
+                <div className="grid grid-cols-3 divide-x divide-slate-200 rounded-lg border border-emerald-200 bg-emerald-50/50 dark:divide-slate-800 dark:border-emerald-900/50 dark:bg-emerald-950/20">
+                  <div className="p-3">
+                    <p className="text-[10px] text-slate-500">Top output</p>
+                    <p className="mt-0.5 truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      {realOutput.topPredictions[0]?.label ??
+                        (realOutput.isImageOutput ? 'Immagine generata' : `${realOutput.outputs.length} tensori`)}
+                    </p>
+                  </div>
+                  <div className="p-3">
+                    <p className="text-[10px] text-slate-500">Confidenza / Shape</p>
+                    <p className="mt-0.5 font-mono text-sm font-semibold text-slate-900 tabular-nums dark:text-slate-100">
+                      {realOutput.topPredictions[0]
+                        ? `${(realOutput.topPredictions[0].prob * 100).toFixed(1)}%`
+                        : realOutput.outputImageDims
+                          ? `${realOutput.outputImageDims[0]}×${realOutput.outputImageDims[1]}`
+                          : `[${realOutput.outputs[0]?.dims.join('×') ?? ''}]`}
+                    </p>
+                  </div>
+                  <div className="p-3">
+                    <p className="text-[10px] text-slate-500">Latenza WASM reale</p>
+                    <p className="mt-0.5 font-mono text-sm font-semibold text-slate-900 tabular-nums dark:text-slate-100">
+                      {realOutput.latencyMs.toFixed(1)} ms
+                    </p>
+                  </div>
+                </div>
+
+                {realOutput.outputImageDataUrl && (
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <p className="mb-1 text-[10px] font-medium text-slate-500">Ingresso</p>
+                      <img src={imageUrl} alt="Ingresso" className="aspect-[4/3] w-full rounded-lg border border-slate-200 object-cover dark:border-slate-700" />
+                    </div>
+                    <div>
+                      <p className="mb-1 text-[10px] font-medium text-slate-500">
+                        Output reale ONNX ({realOutput.outputImageDims?.[0]}×{realOutput.outputImageDims?.[1]})
+                      </p>
+                      <img src={realOutput.outputImageDataUrl} alt="Output ONNX reale" className="aspect-[4/3] w-full rounded-lg border border-emerald-300 object-contain bg-slate-900" />
+                    </div>
+                  </div>
+                )}
+
+                {realOutput.topPredictions.length > 0 && (
+                  <div className="h-56 w-full rounded-lg border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-950/50">
+                    <canvas ref={chartCanvasRef} />
+                  </div>
+                )}
+
+                <div className="space-y-1.5 border-t border-slate-200 pt-3 text-[11px] dark:border-slate-800">
+                  <p className="font-semibold text-slate-700 dark:text-slate-300">Tensori reali I/O eseguiti</p>
+                  {realOutput.inputSummary.map((inp) => (
+                    <div key={`in-${inp.name}`} className="flex items-center justify-between gap-2 font-mono text-[10.5px] text-slate-600 dark:text-slate-400">
+                      <span className="truncate">IN · {inp.name} ({inp.type})</span>
+                      <span>[{inp.dims.join(', ')}]</span>
+                    </div>
+                  ))}
+                  {realOutput.outputs.map((out) => (
+                    <div key={`out-${out.name}`} className="flex items-center justify-between gap-2 font-mono text-[10.5px] text-slate-800 dark:text-slate-200">
+                      <span className="truncate">OUT · {out.name} ({out.type})</span>
+                      <span>
+                        [{out.dims.join(', ')}] · min {out.min.toFixed(2)} / max {out.max.toFixed(2)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </>
+            ) : !output ? (
               <div className="flex h-64 items-center justify-center rounded-lg border border-dashed border-slate-300 px-6 text-center text-xs text-slate-500 dark:border-slate-700 dark:text-slate-400">
                 Nessuna inferenza eseguita ancora per {model.name}.
               </div>

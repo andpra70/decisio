@@ -52,6 +52,15 @@ function fmtNum(v: number, digits = 3): string {
   return Number.isFinite(v) ? v.toFixed(digits) : '—';
 }
 
+function fmtCompact(v: number): string {
+  if (!Number.isFinite(v)) return '—';
+  const abs = Math.abs(v);
+  if (abs >= 1e9) return `${(v / 1e9).toFixed(2)}B`;
+  if (abs >= 1e6) return `${(v / 1e6).toFixed(2)}M`;
+  if (abs >= 1e3) return `${(v / 1e3).toFixed(1)}K`;
+  return String(Math.round(v));
+}
+
 function computeForwardPass(preset: OnnxModelPreset, inputVec: number[]) {
   const x = preset.featureLabels.map((_, i) => inputVec[i] ?? 0.35);
   const hPre = new Array<number>(preset.hiddenDim).fill(0);
@@ -97,11 +106,17 @@ export function ModelInspectorPanel({
   const [viewMode, setViewMode] = useState<'dag' | 'neural'>('dag');
   const [hovered, setHovered] = useState<HoverTarget>(null);
   const [pinned, setPinned] = useState<HoverTarget>(null);
+  const [nodeSearch, setNodeSearch] = useState('');
+  const [opFilter, setOpFilter] = useState<string>('ALL');
+  const [nodePage, setNodePage] = useState(0);
 
   useEffect(() => {
     setSelectedId(activeModelId === 'custom' && customModelBytes ? 'custom' : activeModelId);
     setHovered(null);
     setPinned(null);
+    setNodeSearch('');
+    setOpFilter('ALL');
+    setNodePage(0);
   }, [activeModelId, customModelBytes, customModelMeta?.fileName]);
 
   const activePreset = useMemo<OnnxModelPreset | null>(() => {
@@ -273,20 +288,39 @@ export function ModelInspectorPanel({
       return { width: 1218, height: 398, nodes: layoutNodes, posById };
     }
 
-    // Generic layered fallback layout for custom uploaded ONNX models
-    const spacingX = 160;
-    const width = Math.max(760, 260 + inspected.nodes.length * spacingX);
-    const height = Math.max(320, 120 + Math.max(inspected.inputs.length, inspected.outputs.length, 2) * 76);
+    // Operator counts & filtered window for real-world ONNX graphs (10s - 1000s of nodes)
+    const PAGE_SIZE = 48;
+    const q = nodeSearch.trim().toLowerCase();
+    const filteredNodes = inspected.nodes.filter((n) => {
+      if (opFilter !== 'ALL' && n.opType !== opFilter) return false;
+      if (q && !n.name.toLowerCase().includes(q) && !n.opType.toLowerCase().includes(q)) return false;
+      return true;
+    });
+    const totalPages = Math.max(1, Math.ceil(filteredNodes.length / PAGE_SIZE));
+    const safePage = Math.min(nodePage, totalPages - 1);
+    const pageNodes = filteredNodes.slice(safePage * PAGE_SIZE, (safePage + 1) * PAGE_SIZE);
 
-    inspected.inputs.forEach((inp, idx) => {
+    const cols = 6;
+    const nodeW = 136;
+    const nodeH = 56;
+    const gapX = 28;
+    const gapY = 30;
+    const startX = 24;
+    const startY = 96;
+    const rows = Math.max(1, Math.ceil(pageNodes.length / cols));
+    const width = startX * 2 + cols * nodeW + (cols - 1) * gapX;
+    const height = startY + rows * nodeH + Math.max(0, rows - 1) * gapY + 96;
+
+    // Input tensors along top-left
+    inspected.inputs.slice(0, 6).forEach((inp, idx) => {
       const ln: LayoutNode = {
         id: `in_${inp.name}`,
-        x: 24,
-        y: 60 + idx * 80,
-        w: 118,
-        h: 54,
-        title: inp.name,
-        subtitle: fmtShape(inp.dims),
+        x: startX + idx * (nodeW + 18),
+        y: 18,
+        w: nodeW,
+        h: 50,
+        title: inp.name.length > 16 ? `${inp.name.slice(0, 15)}…` : inp.name,
+        subtitle: `${inp.dataType} ${fmtShape(inp.dims)}`,
         kind: 'input',
         ioName: inp.name,
         ioDims: inp.dims,
@@ -296,15 +330,18 @@ export function ModelInspectorPanel({
       posById.set(ln.id, ln);
     });
 
-    inspected.nodes.slice(0, 24).forEach((n, idx) => {
+    // Wrapped rows of real operator nodes
+    pageNodes.forEach((n, idx) => {
+      const row = Math.floor(idx / cols);
+      const col = idx % cols;
       const ln: LayoutNode = {
         id: n.id,
-        x: 190 + idx * spacingX,
-        y: height / 2 - 28 + (idx % 2 === 0 ? -18 : 18),
-        w: 118,
-        h: 56,
-        title: n.opType,
-        subtitle: fmtShape(n.outputShape),
+        x: startX + col * (nodeW + gapX),
+        y: startY + row * (nodeH + gapY),
+        w: nodeW,
+        h: nodeH,
+        title: n.opType.length > 16 ? `${n.opType.slice(0, 15)}…` : n.opType,
+        subtitle: n.outputShape.length > 0 ? fmtShape(n.outputShape) : (n.name.length > 17 ? `${n.name.slice(0, 16)}…` : n.name),
         kind: 'op',
         nodeRef: n,
       };
@@ -312,15 +349,17 @@ export function ModelInspectorPanel({
       posById.set(ln.id, ln);
     });
 
-    inspected.outputs.forEach((out, idx) => {
+    // Output tensors along bottom row
+    const outY = startY + rows * nodeH + Math.max(0, rows - 1) * gapY + 24;
+    inspected.outputs.slice(0, 6).forEach((out, idx) => {
       const ln: LayoutNode = {
         id: `out_${out.name}`,
-        x: Math.min(width - 142, 190 + Math.min(inspected.nodes.length, 24) * spacingX),
-        y: 60 + idx * 80,
-        w: 118,
-        h: 54,
-        title: out.name,
-        subtitle: fmtShape(out.dims),
+        x: startX + idx * (nodeW + 18),
+        y: outY,
+        w: nodeW,
+        h: 50,
+        title: out.name.length > 16 ? `${out.name.slice(0, 15)}…` : out.name,
+        subtitle: `${out.dataType} ${fmtShape(out.dims)}`,
         kind: 'output',
         ioName: out.name,
         ioDims: out.dims,
@@ -331,7 +370,29 @@ export function ModelInspectorPanel({
     });
 
     return { width, height, nodes: layoutNodes, posById };
-  }, [inspected]);
+  }, [inspected, nodeSearch, opFilter, nodePage]);
+
+  const realGraphMeta = useMemo(() => {
+    if (!inspected) return null;
+    const isDecisio =
+      inspected.nodes.length === 8 &&
+      inspected.nodes.some((n) => n.name === 'mm_hidden') &&
+      inspected.nodes.some((n) => n.name === 'sigmoid_risk');
+    const opCounts = new Map<string, number>();
+    for (const n of inspected.nodes) {
+      opCounts.set(n.opType, (opCounts.get(n.opType) ?? 0) + 1);
+    }
+    const topOps = [...opCounts.entries()].sort((a, b) => b[1] - a[1]);
+    const q = nodeSearch.trim().toLowerCase();
+    const filteredCount = inspected.nodes.filter((n) => {
+      if (opFilter !== 'ALL' && n.opType !== opFilter) return false;
+      if (q && !n.name.toLowerCase().includes(q) && !n.opType.toLowerCase().includes(q)) return false;
+      return true;
+    }).length;
+    const PAGE_SIZE = 48;
+    const totalPages = Math.max(1, Math.ceil(filteredCount / PAGE_SIZE));
+    return { isDecisio, topOps, filteredCount, totalPages, pageSize: PAGE_SIZE };
+  }, [inspected, nodeSearch, opFilter]);
 
   const edgeHighlighted = (edge: InspectedEdge): boolean => {
     if (!target) return true;
@@ -900,25 +961,25 @@ export function ModelInspectorPanel({
           <div className="px-4 py-3">
             <p className="text-xs text-slate-500 dark:text-slate-400">Parametri</p>
             <p className="mt-0.5 font-mono text-xl font-semibold text-slate-900 tabular-nums dark:text-slate-100">
-              {inspected.totalParams}
+              {fmtCompact(inspected.totalParams)}
             </p>
           </div>
           <div className="px-4 py-3">
             <p className="text-xs text-slate-500 dark:text-slate-400">Nodi / Operatori</p>
             <p className="mt-0.5 font-mono text-xl font-semibold text-slate-900 tabular-nums dark:text-slate-100">
-              {inspected.nodes.length}
+              {fmtCompact(inspected.nodes.length)}
             </p>
           </div>
           <div className="px-4 py-3">
             <p className="text-xs text-slate-500 dark:text-slate-400">Connessioni</p>
             <p className="mt-0.5 font-mono text-xl font-semibold text-slate-900 tabular-nums dark:text-slate-100">
-              {inspected.edges.length}
+              {fmtCompact(inspected.edges.length)}
             </p>
           </div>
           <div className="px-4 py-3">
             <p className="text-xs text-slate-500 dark:text-slate-400">FLOPs / inferenza</p>
             <p className="mt-0.5 font-mono text-xl font-semibold text-slate-900 tabular-nums dark:text-slate-100">
-              {inspected.totalFlops}
+              {fmtCompact(inspected.totalFlops)}
             </p>
           </div>
           <div className="px-4 py-3">
@@ -926,6 +987,74 @@ export function ModelInspectorPanel({
             <p className="mt-0.5 font-mono text-sm font-semibold text-slate-900 tabular-nums dark:text-slate-100">
               {formatFileSize(inspected.totalBytes)} · v{inspected.opsetVersion || '?'}
             </p>
+          </div>
+        </section>
+      )}
+
+      {/* Real ONNX operator filter & pagination toolbar when inspecting non-Decisio real models */}
+      {inspected && realGraphMeta && !realGraphMeta.isDecisio && viewMode === 'dag' && (
+        <section className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => { setOpFilter('ALL'); setNodePage(0); }}
+                className={`h-7 whitespace-nowrap rounded-md border px-2 text-[11px] font-medium ${
+                  opFilter === 'ALL'
+                    ? 'border-blue-600 bg-blue-600 text-white'
+                    : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+                }`}
+              >
+                Tutti ({inspected.nodes.length})
+              </button>
+              {realGraphMeta.topOps.slice(0, 8).map(([op, count]) => (
+                <button
+                  key={op}
+                  type="button"
+                  onClick={() => { setOpFilter(op); setNodePage(0); }}
+                  className={`h-7 whitespace-nowrap rounded-md border px-2 text-[11px] font-medium ${
+                    opFilter === op
+                      ? 'border-blue-600 bg-blue-600 text-white'
+                      : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+                  }`}
+                >
+                  {op} <span className="font-mono opacity-75">{count}</span>
+                </button>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={nodeSearch}
+                onChange={(e) => { setNodeSearch(e.target.value); setNodePage(0); }}
+                placeholder="Cerca livello o op…"
+                className="h-7 w-40 rounded-md border border-slate-200 bg-slate-50 px-2.5 text-xs text-slate-800 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+              />
+              {realGraphMeta.totalPages > 1 && (
+                <div className="flex items-center gap-1 text-[11px] text-slate-600 dark:text-slate-300">
+                  <button
+                    type="button"
+                    disabled={nodePage <= 0}
+                    onClick={() => setNodePage((p) => Math.max(0, p - 1))}
+                    className="h-7 rounded-md border border-slate-200 bg-white px-2 font-medium disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800"
+                  >
+                    ←
+                  </button>
+                  <span className="px-1 font-mono tabular-nums">
+                    {Math.min(nodePage + 1, realGraphMeta.totalPages)}/{realGraphMeta.totalPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={nodePage >= realGraphMeta.totalPages - 1}
+                    onClick={() => setNodePage((p) => Math.min(realGraphMeta.totalPages - 1, p + 1))}
+                    className="h-7 rounded-md border border-slate-200 bg-white px-2 font-medium disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800"
+                  >
+                    →
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </section>
       )}

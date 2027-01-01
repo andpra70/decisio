@@ -209,38 +209,83 @@ function parseTensorProto(bytes: Uint8Array): InspectedInitializer {
   }
 
   const dataType = ONNX_DATA_TYPES[dataTypeCode] ?? `TYPE_${dataTypeCode}`;
-  const values: number[] = [];
-  if (rawBytes && dataType === 'FLOAT32') {
-    const copy = rawBytes.slice();
-    const f32 = new Float32Array(copy.buffer, copy.byteOffset, Math.floor(copy.byteLength / 4));
-    for (let i = 0; i < f32.length; i++) values.push(f32[i]);
-  } else if (floatData.length > 0) {
-    values.push(...floatData);
-  }
-
-  const count = dims.length > 0 ? dims.reduce((a, b) => a * Math.max(1, b), 1) : values.length;
+  const dimsCount = dims.length > 0 ? dims.reduce((a, b) => a * Math.max(1, b), 1) : 0;
   const elemBytes = DATA_TYPE_BYTES[dataType] ?? 4;
-  const byteSize = rawBytes ? rawBytes.byteLength : count * elemBytes;
+  const byteSize = rawBytes ? rawBytes.byteLength : Math.max(dimsCount, floatData.length) * elemBytes;
+  const count = dimsCount > 0 ? dimsCount : rawBytes ? Math.floor(rawBytes.byteLength / elemBytes) : floatData.length;
+
+  const MAX_FULL_VALUES = 4096;
+  const MAX_SAMPLE_COUNT = 2048;
+  const values: number[] = [];
 
   let min = 0;
   let max = 0;
   let sum = 0;
   let sumSq = 0;
   let zeros = 0;
-  if (values.length > 0) {
-    min = values[0];
-    max = values[0];
-    for (const v of values) {
-      if (v < min) min = v;
-      if (v > max) max = v;
-      sum += v;
-      sumSq += v * v;
-      if (Math.abs(v) < 1e-4) zeros++;
+  let sampled = 0;
+
+  if (rawBytes && dataType === 'FLOAT32' && rawBytes.byteLength >= 4) {
+    const f32Len = Math.floor(rawBytes.byteLength / 4);
+    const dv = new DataView(rawBytes.buffer, rawBytes.byteOffset, f32Len * 4);
+    if (f32Len <= MAX_FULL_VALUES) {
+      min = dv.getFloat32(0, true);
+      max = min;
+      for (let i = 0; i < f32Len; i++) {
+        const v = dv.getFloat32(i * 4, true);
+        values.push(v);
+        if (Number.isFinite(v)) {
+          if (v < min) min = v;
+          if (v > max) max = v;
+          sum += v;
+          sumSq += v * v;
+          if (Math.abs(v) < 1e-4) zeros++;
+          sampled++;
+        }
+      }
+    } else {
+      // Sample evenly without allocating a giant JS number[] array
+      const stride = Math.max(1, Math.floor(f32Len / MAX_SAMPLE_COUNT));
+      let init = false;
+      for (let i = 0; i < f32Len; i += stride) {
+        const v = dv.getFloat32(i * 4, true);
+        if (!Number.isFinite(v)) continue;
+        if (!init) {
+          min = v;
+          max = v;
+          init = true;
+        }
+        if (v < min) min = v;
+        if (v > max) max = v;
+        sum += v;
+        sumSq += v * v;
+        if (Math.abs(v) < 1e-4) zeros++;
+        sampled++;
+      }
+    }
+  } else if (floatData.length > 0) {
+    const keepFull = floatData.length <= MAX_FULL_VALUES;
+    const stride = keepFull ? 1 : Math.max(1, Math.floor(floatData.length / MAX_SAMPLE_COUNT));
+    min = floatData[0];
+    max = floatData[0];
+    for (let i = 0; i < floatData.length; i += stride) {
+      const v = floatData[i];
+      if (keepFull) values.push(v);
+      if (Number.isFinite(v)) {
+        if (v < min) min = v;
+        if (v > max) max = v;
+        sum += v;
+        sumSq += v * v;
+        if (Math.abs(v) < 1e-4) zeros++;
+        sampled++;
+      }
     }
   }
-  const n = Math.max(1, values.length);
+
+  const n = Math.max(1, sampled);
   const mean = sum / n;
   const variance = Math.max(0, sumSq / n - mean * mean);
+  const scaleFactor = sampled > 0 ? count / sampled : 1;
 
   return {
     name,
@@ -254,8 +299,8 @@ function parseTensorProto(bytes: Uint8Array): InspectedInitializer {
       max,
       mean,
       std: Math.sqrt(variance),
-      l2Norm: Math.sqrt(sumSq),
-      sparsityPct: values.length > 0 ? (zeros / values.length) * 100 : 0,
+      l2Norm: Math.sqrt(sumSq * scaleFactor),
+      sparsityPct: sampled > 0 ? (zeros / sampled) * 100 : 0,
     },
   };
 }
@@ -411,18 +456,47 @@ function describeNodePurpose(opType: string, name: string): {
   }
 
   const genericMap: Record<string, string> = {
+    Conv: 'Convoluzione 2D/ND: applica filtri spaziali appresi per estrarre bordi, texture, forme e feature gerarchiche.',
+    ConvTranspose: 'Convoluzione trasposta (deconvoluzione): aumenta la risoluzione spaziale della mappa di feature.',
+    BatchNormalization: 'Normalizza canali per media e varianza stabilizzando la distribuzione delle attivazioni.',
+    InstanceNormalization: 'Normalizzazione per singola immagine e canale, tipica dei modelli di style transfer.',
+    LayerNormalization: 'Normalizza le feature lungo la dimensione nascosta (fondamentale nei Transformer NLP).',
+    MaxPool: 'Pooling massimo: riduce la risoluzione mantenendo le attivazioni spaziali più forti.',
+    AveragePool: 'Pooling medio: aggrega localmente i valori riducendo la dimensione della mappa di feature.',
+    GlobalAveragePool: 'Riduce ogni canale spaziale alla sua media scalare prima del classificatore finale.',
+    Concat: 'Concatena più tensori lungo un asse (usato in Inception, DenseNet, U-Net, FPN e YOLO).',
+    Reshape: 'Riorganizza le dimensioni del tensore senza alterarne il contenuto numerico.',
+    Flatten: 'Appiattisce le dimensioni spaziali in un vettore 2D pronto per i livelli densi.',
+    Transpose: 'Permuta gli assi del tensore (es. conversione tra layout NCHW e NHWC).',
+    Clip: 'Limita i valori tra un minimo e un massimo (es. ReLU6 [0, 6] in MobileNet v2).',
+    LeakyRelu: 'ReLU con pendenza ridotta per valori negativi per evitare neuroni spenti.',
+    Dropout: 'Livello di regolarizzazione (pass-through in fase di inferenza).',
+    Unsqueeze: 'Inserisce una dimensione unitaria (es. batch o canale) nel tensore.',
+    Squeeze: 'Rimuove dimensioni unitarie ridondanti dal tensore.',
+    Gather: 'Seleziona righe o embedding da una tabella tramite indici (token NLP o anchor).',
+    Pad: 'Aggiunge zeri o riflessi ai bordi dell’immagine prima di convoluzioni o pooling.',
+    Resize: 'Ridimensiona spazialmente la feature map (nearest o bilinear) nei neck FPN/YOLO.',
+    Upsample: 'Aumenta la risoluzione della feature map tramite interpolazione.',
+    NonMaxSuppression: 'Filtra le bounding box sovrapposte mantenendo solo le rilevazioni migliori.',
+    Constant: 'Produce un tensore costante incorporato nel grafo.',
+    Shape: 'Legge dinamicamente la forma del tensore in ingresso.',
+    Split: 'Divide un tensore in più rami paralleli lungo un asse.',
+    Slice: 'Estrae una sotto-porzione indicizzata del tensore.',
+    Mul: 'Moltiplicazione elemento per elemento (scaling, gating o attenzione).',
+    Sub: 'Sottrazione elemento per elemento (centratura o normalizzazione input).',
+    Div: 'Divisione elemento per elemento (normalizzazione o scala attention).',
+    Sqrt: 'Radice quadrata elemento per elemento.',
+    ReduceMean: 'Calcola la media lungo uno o più assi.',
+    Cast: 'Converte il tipo numerico del tensore (es. FLOAT32 ↔ INT64).',
+    Where: 'Selezione condizionale elemento per elemento.',
+    Expand: 'Replica un tensore per broadcasting su una nuova forma.',
     MatMul: 'Moltiplicazione matriciale tra tensori: combina linearmente i segnali di ingresso con i pesi appresi.',
     Gemm: 'General Matrix Multiplication (α·A·B + β·C): livello denso completo con bias integrato.',
-    Add: 'Somma elemento per elemento: tipicamente applica un bias o una connessione residua.',
+    Add: 'Somma elemento per elemento: applica un bias o una connessione residua (skip connection).',
     Relu: 'Attivazione ReLU max(0, x): introduce non-linearità mantenendo gradiente costante per valori positivi.',
     Sigmoid: 'Attivazione sigmoide: mappa il segnale in una probabilità o indice continuo tra 0 e 1.',
     Softmax: 'Normalizza i punteggi grezzi (logits) in una distribuzione di probabilità la cui somma è 100%.',
     Tanh: 'Attivazione tangente iperbolica: comprime il segnale tra -1 e +1.',
-    Conv: 'Convoluzione spaziale: estrae pattern locali (bordi, texture, forme) da tensori multidimensionali.',
-    MaxPool: 'Pooling massimo: riduce la risoluzione spaziale preservando le attivazioni più forti.',
-    BatchNormalization: 'Normalizza le attivazioni per stabilizzare scala e distribuzione.',
-    Reshape: 'Riorganizza la forma (shape) del tensore senza modificare i dati.',
-    Transpose: 'Permuta gli assi del tensore per adattarne il layout all’operatore successivo.',
   };
 
   return {
